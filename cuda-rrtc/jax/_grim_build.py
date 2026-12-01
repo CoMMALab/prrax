@@ -211,6 +211,8 @@ def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, e
     flags = (f"-DMAX_JOINTS={mr.n_joints}", f"-DMAX_ACT={max(mr.n_act, 6)}",
              f"-DMAX_EE={max(len(ee_joints), 1)}",
              "-DGRIM_SOLVE_N_BUCKETS(X)=X(1)", f"-DPRRAX_SRC={_sources_hash()}")
+    if ctx.get("resolution") is not None:  # edge waypoints per unit of configuration distance (default 32)
+        flags += (f"-DPRRAX_RESOLUTION={float(ctx['resolution'])}f",)
     key = hashlib.sha1("\x00".join((header, gen, *flags)).encode()).hexdigest()
     if key not in _cache:
         so = _build.compile_kernel(str(_SOURCE), {"grim_robot_gen.cuh": header,

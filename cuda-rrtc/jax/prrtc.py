@@ -98,7 +98,7 @@ def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -
     """The build ``(planner, fk, tsr)`` for a context's robot and sphere model with constraint
     frames ``ee_joints`` (built on first use); ``edge``: the traced_edge kernel's tier and padded
     world counts (``_grim_build._traced_spheres``)."""
-    h = hashlib.sha1(f"{id(collision_context['robot'])}{ee_joints}{edge}".encode())
+    h = hashlib.sha1(f"{id(collision_context['robot'])}{ee_joints}{edge}{collision_context.get('resolution')}".encode())
     for k in _grim_build.ROBOT_KEYS:
         h.update(np.ascontiguousarray(collision_context[k]).tobytes())
     key = h.hexdigest()
@@ -198,8 +198,12 @@ def config_in_collision(collision_context, q, constraints: list[TSRConstraint] =
     name = _planner_targets(collision_context, ee)[3]
     q = np.atleast_2d(np.asarray(q, np.float32))
     worlds = _pack_worlds([collision_context])
+    hm = _heightmap_block([collision_context])
+    mode = _resolve_collision_mode(collision_checker)
+    if hm is not None and mode == 4:
+        raise ValueError("heightmap worlds are checked by binary / differentiable / binary_coarse(_coop), not traced_edge")
     hit = jax.ffi.ffi_call(name, jax.ShapeDtypeStruct((q.shape[0],), jnp.int32))(
-        q, *worlds[:4], worlds[4].astype(np.float32), mode=np.int32(_resolve_collision_mode(collision_checker)))
+        q, *worlds[:4], worlds[4].astype(np.float32), _NO_HEIGHTMAP if hm is None else hm, mode=np.int32(mode))
     return np.asarray(hit).astype(bool)
 
 
@@ -271,6 +275,22 @@ def _pack_worlds(contexts) -> list[np.ndarray]:
     return out + [counts]
 
 
+_NO_HEIGHTMAP = np.zeros(9, np.float32)
+
+
+def _heightmap_block(contexts) -> Optional[np.ndarray]:
+    """The heightmap block every problem of a call shares (``CollisionContext::heightmap`` in CUDA:
+    [has, rows, cols, cx, cy, cz, dx, dy, height_scale] + heights), or None. The block is one per call,
+    not per problem: a batch with differing heightmaps raises."""
+    blocks = [c.get("heightmap") for c in contexts]
+    if all(b is None for b in blocks):
+        return None
+    first = blocks[0]
+    if any(b is None or (b is not first and not np.array_equal(b, first)) for b in blocks):
+        raise ValueError("every problem of a call must share one heightmap (or none)")
+    return np.asarray(first, np.float32)
+
+
 def _check_warps(warps_per_problem):
     if warps_per_problem not in (1, 2, 4):
         raise ValueError(f"warps_per_problem must be 1, 2 or 4, got {warps_per_problem}")
@@ -297,6 +317,9 @@ def _solve(
         raise ValueError(f"projection.mode must be one of {sorted(_PROJ_MODES)}")
     ee = tuple(sorted({c.ee_joint for cons in constraints for c in cons}))
     worlds = _pack_worlds(contexts)
+    hm = _heightmap_block(contexts)
+    if hm is not None and collision_mode == 4:
+        raise ValueError("heightmap worlds are checked by binary / differentiable / binary_coarse(_coop), not traced_edge")
     edge = None
     if collision_mode == 4:
         tier, P = edge_tier
@@ -328,7 +351,7 @@ def _solve(
         collision_margin=float(collision_margin), shortcut_rounds=int(shortcut_rounds),
         warps_per_problem=int(warps_per_problem),
         num_goals=int(goal_configs.shape[1]), mw0=worlds[0].shape[1], mw1=worlds[1].shape[1],
-        mw2=worlds[2].shape[1], mw3=worlds[3].shape[1],
+        mw2=worlds[2].shape[1], mw3=worlds[3].shape[1], heightmap=int(hm is not None),
     )
     # AO-x (MR. POP / pAORRTC): pass 0 finds any path; each further pass replans from scratch
     # for a path cheaper than the best so far (informed sampling, cost-bounded trees). A
@@ -336,7 +359,8 @@ def _solve(
     def run(best):
         # One host->device copy: every input in one float32 buffer (layout: PrrtcPlannerImpl).
         raw = call(np.concatenate([a.astype(np.float32, copy=False).ravel() for a in (
-            start_configs, goal_configs, min_vals, max_vals, *worlds, packed, best)]))
+            start_configs, goal_configs, min_vals, max_vals, *worlds, packed, best,
+            *(() if hm is None else (hm,)))]))
         # Only the small outputs and the traced path leave the device (trees on request), in one
         # transfer for small batches (whole path buffers), per problem for large ones.
         small = (raw[4], raw[6], raw[7], raw[8], raw[9], raw[13])
@@ -636,9 +660,12 @@ def simplify_paths(paths, collision_context, constraints: Sequence = (), *, roun
     lo = np.asarray(-np.pi * np.ones(dim) if min_vals is None else min_vals, np.float32)
     hi = np.asarray(np.pi * np.ones(dim) if max_vals is None else max_vals, np.float32)
     worlds = _pack_worlds([collision_context] * batch)
+    hm = _heightmap_block([collision_context])
+    if hm is not None and _resolve_collision_mode(collision_checker) == 4:
+        raise ValueError("heightmap worlds are checked by binary / differentiable / binary_coarse(_coop), not traced_edge")
     packed = np.stack([_pack_constraints(cons, ee, projection)] * batch)
     inputs = np.concatenate([a.astype(np.float32, copy=False).ravel()
-                             for a in (lo, hi, *worlds, packed)])
+                             for a in (lo, hi, *worlds, packed, *(() if hm is None else (hm,)))])
     f = jax.ffi.ffi_call(name, (jax.ShapeDtypeStruct((batch, max_path, dim), jnp.float32),
                                 jax.ShapeDtypeStruct((batch,), jnp.int32)))
     Pn, ln = jax.device_get(f(inputs, P, lens, rounds=np.int32(rounds), step_size=np.float32(step_size),
@@ -649,7 +676,8 @@ def simplify_paths(paths, collision_context, constraints: Sequence = (), *, roun
                               mw1=np.int32(worlds[1].shape[1]), mw2=np.int32(worlds[2].shape[1]),
                               mw3=np.int32(worlds[3].shape[1]),
                               parts=np.int32(int(shortcut) | 2 * int(smooth)),
-                              warps_per_problem=np.int32(warps_per_problem)))
+                              warps_per_problem=np.int32(warps_per_problem),
+                              heightmap=np.int32(hm is not None)))
     for b, i in enumerate(live):
         out[i] = np.asarray(Pn[b, :int(ln[b])])
     return out

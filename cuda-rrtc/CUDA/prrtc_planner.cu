@@ -204,6 +204,9 @@ struct CollisionContext {
     int n_world_capsules;
     int n_world_boxes;
     int n_world_halfspaces;
+    // Heightmap block (nullptr: none): [has, rows, cols, cx, cy, cz, dx, dy, height_scale] then the
+    // heights [rows, cols] (row r along +y, column c along +x, grid centred on (cx, cy), base at cz).
+    const float* heightmap = nullptr;
     int enabled;
     // Collision-checker selection:
     //   0 = binary       — pRRTC-style early-exit boolean check on mantis's traced FK
@@ -220,6 +223,28 @@ struct CollisionContext {
     float collision_margin;
     const int* solved;             // the problem's solved flag: long checks stop once it is set
 };
+
+// Vertical clearance of a sphere above a heightmap, as pyroffi's heightmap_sphere: the surface height
+// under the sphere centre by bilinear interpolation (grid coordinates clamped to the grid, map_coordinates'
+// "nearest" mode), minus the radius. Only meaningful for heightmaps of vertical walls (2D worlds).
+__device__ __forceinline__ float sphere_heightmap_dist(const float* __restrict__ hm, float sx, float sy, float sz, float rr) {
+    const int rows = static_cast<int>(hm[1]), cols = static_cast<int>(hm[2]);
+    float c = (sx - hm[3]) / hm[6] + 0.5f * (cols - 1);
+    float r = (sy - hm[4]) / hm[7] + 0.5f * (rows - 1);
+    c = fminf(fmaxf(c, 0.0f), (float)(cols - 1));
+    r = fminf(fmaxf(r, 0.0f), (float)(rows - 1));
+    const int c0 = min(static_cast<int>(floorf(c)), max(cols - 2, 0));
+    const int r0 = min(static_cast<int>(floorf(r)), max(rows - 2, 0));
+    const int c1 = min(c0 + 1, cols - 1), r1 = min(r0 + 1, rows - 1);
+    const float fc = c - c0, fr = r - r0;
+    const float* h = hm + 9;
+    const float z = (1.0f - fr) * ((1.0f - fc) * h[r0 * cols + c0] + fc * h[r0 * cols + c1])
+                  + fr * ((1.0f - fc) * h[r1 * cols + c0] + fc * h[r1 * cols + c1]);
+    return (sz - hm[5]) - z * hm[8] - rr;
+}
+
+__device__ __forceinline__ bool has_heightmap(const float* hm) { return hm != nullptr && hm[0] > 0.5f; }
+
 
 // True once the problem is solved: a collision check in flight gives up (reporting "in
 // collision", which only fails an edge nobody needs any more).
@@ -303,6 +328,8 @@ __device__ __forceinline__ bool prrtc_config_in_collision_differentiable(
                                                   hs[3], hs[4], hs[5]);
             cost += colldist_from_sdf(d, margin);
         }
+        if (has_heightmap(ctx.heightmap))
+            cost += colldist_from_sdf(sphere_heightmap_dist(ctx.heightmap, sx, sy, sz, rr), margin);
     }
 
     for (int p = 0; p < prrax::n_self_pairs; ++p) {
@@ -356,6 +383,7 @@ __device__ __forceinline__ bool prrtc_sphere_vs_world(
                                   hs[3], hs[4], hs[5]) <= 0.0f)
             return true;
     }
+    if (has_heightmap(ctx.heightmap) && sphere_heightmap_dist(ctx.heightmap, sx, sy, sz, rr) <= 0.0f) return true;
     return false;
 }
 
@@ -493,7 +521,9 @@ __device__ __forceinline__ bool prrtc_config_in_collision(
 // checked as is. resolution = the robot's VAMP resolution (PandaMarker: 32 per rad). True if
 // the gap is invalid.
 #ifndef PRRAX_RESOLUTION
+#ifndef PRRAX_RESOLUTION   // waypoints per unit of configuration distance; a build flag may override it
 #define PRRAX_RESOLUTION 32.0f
+#endif
 #endif
 #ifndef PRRAX_GAP_MAX_SUB
 #define PRRAX_GAP_MAX_SUB 64
@@ -748,7 +778,7 @@ __device__ void plan_problem(
         ctx_sh.n_world_halfspaces = static_cast<int>(world_counts[3]);
         ctx_sh.enabled = (prrax::n_spheres > 0 &&
             (world_counts[0] > 0.f || world_counts[1] > 0.f || world_counts[2] > 0.f || world_counts[3] > 0.f ||
-             prrax::n_self_pairs > 0)) ? 1 : 0;
+             has_heightmap(ctx_in.heightmap) || prrax::n_self_pairs > 0)) ? 1 : 0;
     }
     __syncthreads();
     const CollisionContext& collision_ctx = ctx_sh;
@@ -1438,6 +1468,7 @@ struct BatchLayout {
     unsigned long long *t_start, *t_end;
     const float *starts, *goals, *cons, *w_sph, *w_cap, *w_box, *w_hs, *best;
     const float* counts;
+    const float* heightmap = nullptr;   // shared by every problem of the call (prrax heightmap block)
     int batch, dim, num_goals, max_nodes, max_w[4];
     size_t wps_size;
 };
@@ -1497,6 +1528,7 @@ __global__ void prrax_plan_batch_kernel(
         ctx.world_capsules = L.w_cap + (size_t)p * L.max_w[1] * 7;
         ctx.world_boxes = L.w_box + (size_t)p * L.max_w[2] * 15;
         ctx.world_halfspaces = L.w_hs + (size_t)p * L.max_w[3] * 6;
+        ctx.heightmap = L.heightmap;
         ctx.collision_mode = collision_mode;
         ctx.collision_margin = collision_margin;
         ctx.solved = L.solved + p;
@@ -1622,12 +1654,13 @@ __global__ void prrax_shortcut_batch_kernel(
         ctx_sh.world_capsules = L.w_cap + (size_t)p * L.max_w[1] * 7;
         ctx_sh.world_boxes = L.w_box + (size_t)p * L.max_w[2] * 15;
         ctx_sh.world_halfspaces = L.w_hs + (size_t)p * L.max_w[3] * 6;
+        ctx_sh.heightmap = L.heightmap;
         ctx_sh.n_world_spheres = static_cast<int>(c[0]);
         ctx_sh.n_world_capsules = static_cast<int>(c[1]);
         ctx_sh.n_world_boxes = static_cast<int>(c[2]);
         ctx_sh.n_world_halfspaces = static_cast<int>(c[3]);
         ctx_sh.enabled = (prrax::n_spheres > 0 &&
-            (c[0] > 0.f || c[1] > 0.f || c[2] > 0.f || c[3] > 0.f || prrax::n_self_pairs > 0)) ? 1 : 0;
+            (c[0] > 0.f || c[1] > 0.f || c[2] > 0.f || c[3] > 0.f || has_heightmap(L.heightmap) || prrax::n_self_pairs > 0)) ? 1 : 0;
         ctx_sh.collision_mode = collision_mode;
         ctx_sh.collision_margin = collision_margin;
         ctx_sh.solved = &zero_sh;   // never aborts: the problem is already solved
@@ -1936,6 +1969,7 @@ struct PrraxPlanSettings {
     int max_nodes, granularity, collision_mode; float collision_margin; int shortcut_rounds;
     int batch, dim, num_goals; int mw[4];
     int warps_per_problem;   // block = 32 * this threads (1, 2, 4); 0 (unset) = 1
+    int heightmap = 0;       // 1: the packed inputs end with a heightmap block (CollisionContext::heightmap)
 };
 
 // The planner on raw device pointers: setup, persistent planning, path tracing and (optionally)
@@ -1960,6 +1994,7 @@ static cudaError_t prrax_plan_raw(cudaStream_t stream, const float* inputs, cons
     const float* counts_in = in;                 in += (size_t)batch * 4;
     const float* cons_in = in;                   in += (size_t)batch * PRRAX_CONS_SIZE;
     const float* best_in = in;                   // [batch] AO-x cost bound (FLT_MAX: any path, < 0: skip)
+    const float* hm_in = S.heightmap ? best_in + batch : nullptr;   // heightmap block, shared by the batch
     const size_t wps_size = B.wps_size;
     const int max_path = B.max_path;
     if (!prrax_pool_cur) return cudaErrorInvalidValue;   // no PrraxScratchScope open
@@ -1979,7 +2014,7 @@ static cudaError_t prrax_plan_raw(cudaStream_t stream, const float* inputs, cons
     L.t_start = g_pool.times; L.t_end = g_pool.times + batch;
     L.starts = starts_in; L.goals = goals_in; L.cons = cons_in; L.best = best_in;
     L.w_sph = w_sph; L.w_cap = w_cap; L.w_box = w_box; L.w_hs = w_hs;
-    L.counts = counts_in;
+    L.counts = counts_in; L.heightmap = hm_in;
     L.batch = batch; L.dim = dim; L.num_goals = num_goals; L.max_nodes = max_nodes; L.wps_size = wps_size;
     L.max_w[0] = mw0; L.max_w[1] = mw1; L.max_w[2] = mw2; L.max_w[3] = mw3;
 
@@ -2046,6 +2081,7 @@ static ffi::Error PrrtcPlannerImpl(
     // goals [batch, num_goals, dim], min_vals [dim], max_vals [dim], world spheres
     // [batch, mw0, 4], capsules [batch, mw1, 7], boxes [batch, mw2, 15], halfspaces
     // [batch, mw3, 6], world counts [batch, 4], constraints [batch, PRRAX_CONS_SIZE],
+    // (with the heightmap attribute: then the heightmap block, see CollisionContext::heightmap),
     // AO-x cost bounds [batch].
     ffi::Buffer<ffi::DataType::F32> inputs,
     ffi::Result<ffi::Buffer<ffi::DataType::F32>> tree_a_configs,   // [batch, dim, max_nodes]
@@ -2077,7 +2113,7 @@ static ffi::Error PrrtcPlannerImpl(
     float collision_margin,
     int shortcut_rounds,
     int batch, int dim, int num_goals, int mw0, int mw1, int mw2, int mw3,
-    int warps_per_problem
+    int warps_per_problem, int heightmap
 ) {
     PrraxPlanBuffers B{tree_a_configs->typed_data(), tree_b_configs->typed_data(),
                        tree_a_parents->typed_data(), tree_b_parents->typed_data(),
@@ -2090,7 +2126,7 @@ static ffi::Error PrrtcPlannerImpl(
     PrraxPlanSettings S{max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
                         dynamic_domain, dd_alpha, dd_radius, dd_min_radius, max_nodes, granularity,
                         collision_mode, collision_margin, shortcut_rounds, batch, dim, num_goals,
-                        {mw0, mw1, mw2, mw3}, warps_per_problem};
+                        {mw0, mw1, mw2, mw3}, warps_per_problem, heightmap};
     PrraxScratchScope scope(scratch);
     const cudaError_t e = prrax_plan_raw(stream, inputs.typed_data(), B, S);
     if (e != cudaSuccess) return ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
@@ -2139,6 +2175,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int>("mw2")
         .Attr<int>("mw3")
         .Attr<int>("warps_per_problem")
+        .Attr<int>("heightmap")   // 1: the packed inputs end with a heightmap block
 );
 
 // Frame poses of this build's FK at configurations q [B, dim] -> T [B, n_frames, 7]. Checks a
@@ -2216,6 +2253,7 @@ __device__ int g_never_solved = 0;
 __global__ void prrax_cc_kernel(const float* __restrict__ q, const float* __restrict__ w_sph,
                                 const float* __restrict__ w_cap, const float* __restrict__ w_box,
                                 const float* __restrict__ w_hs, const float* __restrict__ counts,
+                                const float* __restrict__ hm,
                                 int* __restrict__ hit, int batch, int dim, int mode) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= batch) return;
@@ -2223,8 +2261,9 @@ __global__ void prrax_cc_kernel(const float* __restrict__ q, const float* __rest
     ctx.world_spheres = w_sph; ctx.world_capsules = w_cap; ctx.world_boxes = w_box; ctx.world_halfspaces = w_hs;
     ctx.n_world_spheres = static_cast<int>(counts[0]); ctx.n_world_capsules = static_cast<int>(counts[1]);
     ctx.n_world_boxes = static_cast<int>(counts[2]); ctx.n_world_halfspaces = static_cast<int>(counts[3]);
+    ctx.heightmap = hm;
     ctx.enabled = (prrax::n_spheres > 0 && (counts[0] > 0.f || counts[1] > 0.f || counts[2] > 0.f ||
-                   counts[3] > 0.f || prrax::n_self_pairs > 0)) ? 1 : 0;
+                   counts[3] > 0.f || has_heightmap(hm) || prrax::n_self_pairs > 0)) ? 1 : 0;
     ctx.collision_mode = mode; ctx.collision_margin = 0.f; ctx.solved = &g_never_solved;
     float x[CONFIG_DIM_MAX];
     for (int k = 0; k < dim; ++k) x[k] = q[b * dim + k];
@@ -2234,13 +2273,13 @@ __global__ void prrax_cc_kernel(const float* __restrict__ q, const float* __rest
 static ffi::Error PrraxCcImpl(cudaStream_t stream, ffi::Buffer<ffi::DataType::F32> q,
                               ffi::Buffer<ffi::DataType::F32> w_sph, ffi::Buffer<ffi::DataType::F32> w_cap,
                               ffi::Buffer<ffi::DataType::F32> w_box, ffi::Buffer<ffi::DataType::F32> w_hs,
-                              ffi::Buffer<ffi::DataType::F32> counts,
+                              ffi::Buffer<ffi::DataType::F32> counts, ffi::Buffer<ffi::DataType::F32> hm,
                               ffi::Result<ffi::Buffer<ffi::DataType::S32>> hit, int mode) {
     const int batch = static_cast<int>(q.dimensions()[0]);
     const int dim = static_cast<int>(q.dimensions()[1]);
     prrax_cc_kernel<<<(batch + 63) / 64, 64, 0, stream>>>(
         q.typed_data(), w_sph.typed_data(), w_cap.typed_data(), w_box.typed_data(), w_hs.typed_data(),
-        counts.typed_data(), hit->typed_data(), batch, dim, mode);
+        counts.typed_data(), hm.typed_data(), hit->typed_data(), batch, dim, mode);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
 }
@@ -2255,6 +2294,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::Buffer<ffi::DataType::F32>>()   // boxes [1, mw2, 15]
         .Arg<ffi::Buffer<ffi::DataType::F32>>()   // halfspaces [1, mw3, 6]
         .Arg<ffi::Buffer<ffi::DataType::F32>>()   // counts [1, 4]
+        .Arg<ffi::Buffer<ffi::DataType::F32>>()   // heightmap block (9 zeros: none)
         .Ret<ffi::Buffer<ffi::DataType::S32>>()   // hit [B]
         .Attr<int>("mode")
 );
@@ -2270,12 +2310,12 @@ __global__ void prrax_fill_int_kernel(int* x, int n, int v) {
 // In place on device: `path` [batch, max_path, dim] / `path_len` [batch]. `inputs` packs
 // min_vals [dim], max_vals [dim], world spheres [batch, mw0, 4], capsules [batch, mw1, 7], boxes
 // [batch, mw2, 15], halfspaces [batch, mw3, 6], counts [batch, 4], constraints
-// [batch, PRRAX_CONS_SIZE].
+// [batch, PRRAX_CONS_SIZE] and, with `heightmap`, the heightmap block (CollisionContext::heightmap).
 static cudaError_t prrax_simplify_raw(cudaStream_t stream, const float* inputs, float* path, int* path_len,
                                       int max_path, int rounds, float step_size, int granularity,
                                       int collision_mode, float collision_margin, int batch, int dim,
                                       const int mw[4], int parts = 3,     // parts: 1 shortcut, 2 smooth
-                                      int warps_per_problem = 1) {
+                                      int warps_per_problem = 1, int heightmap = 0) {
     const float* in = inputs;
     const float* min_in = in;            in += dim;
     const float* max_in = in;            in += dim;
@@ -2294,6 +2334,7 @@ static cudaError_t prrax_simplify_raw(cudaStream_t stream, const float* inputs, 
     L.solved = g_pool.ints;                              // every problem "solved"
     prrax_fill_int_kernel<<<(batch + 255) / 256, 256, 0, stream>>>(L.solved, batch, 1);
     L.cons = cons_in; L.w_sph = w_sph; L.w_cap = w_cap; L.w_box = w_box; L.w_hs = w_hs; L.counts = counts_in;
+    L.heightmap = heightmap ? cons_in + (size_t)batch * PRRAX_CONS_SIZE : nullptr;   // block after the constraints
     L.batch = batch; L.dim = dim;
     for (int k = 0; k < 4; ++k) L.max_w[k] = mw[k];
     const int seg_max = 16 * granularity;
@@ -2331,7 +2372,7 @@ static ffi::Error PrraxSimplifyImpl(
     ffi::Result<ffi::Buffer<ffi::DataType::F32>> path,
     ffi::Result<ffi::Buffer<ffi::DataType::S32>> path_len,
     int rounds, float step_size, int granularity, int collision_mode, float collision_margin,
-    int batch, int dim, int mw0, int mw1, int mw2, int mw3, int parts, int warps_per_problem)
+    int batch, int dim, int mw0, int mw1, int mw2, int mw3, int parts, int warps_per_problem, int heightmap)
 {
     const int max_path = static_cast<int>(path->dimensions()[1]);
     cudaMemcpyAsync(path->typed_data(), path_in.typed_data(), sizeof(float) * (size_t)batch * max_path * dim,
@@ -2341,7 +2382,7 @@ static ffi::Error PrraxSimplifyImpl(
     PrraxScratchScope scope(scratch);
     const cudaError_t e = prrax_simplify_raw(stream, inputs.typed_data(), path->typed_data(), path_len->typed_data(),
                                              max_path, rounds, step_size, granularity, collision_mode,
-                                             collision_margin, batch, dim, mw, parts, warps_per_problem);
+                                             collision_margin, batch, dim, mw, parts, warps_per_problem, heightmap);
     return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
 }
 
@@ -2368,4 +2409,5 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int>("mw3")
         .Attr<int>("parts")                      // 1 shortcut graph, 2 B-spline smoothing, 3 both
         .Attr<int>("warps_per_problem")          // block = 32 * this threads
+        .Attr<int>("heightmap")                  // 1: the packed inputs end with a heightmap block
 );
