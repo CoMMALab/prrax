@@ -116,12 +116,38 @@ def world_obstacles_to_exact(obstacles) -> dict[str, np.ndarray]:
     }
 
 
-def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_spheres=None):
+def heightmap_to_exact(hm) -> np.ndarray:
+    """A pyroffi ``Heightmap`` (unbatched, axis-aligned pose) -> the prrax heightmap block, the context's
+    ``"heightmap"`` entry: [1, rows, cols, cx, cy, cz, dx, dy, height_scale] + heights [rows, cols]
+    (row r along +y, column c along +x, grid centred on the pose's translation, as pyroffi's
+    ``Heightmap._interpolate_height_at_coords``). Collision = pyroffi's ``heightmap_sphere``: the height
+    under each robot sphere's centre (bilinear) against the sphere's bottom. A sphere's horizontal extent is
+    not checked, so for a 2D world of vertical walls dilate the walls by the robot radius in the map itself
+    (as Anytime GTMP and ggf.movingai do)."""
+    if hm.get_batch_axes():
+        raise ValueError("one unbatched heightmap per context")
+    rot = np.asarray(hm.pose.rotation().as_matrix(), np.float32)
+    if not np.allclose(rot, np.eye(3), atol=1e-6):
+        raise ValueError("prrax heightmaps must be axis-aligned (identity rotation)")
+    data = np.asarray(hm.height_data, np.float32)
+    rows, cols = data.shape
+    c = np.asarray(hm.pose.translation(), np.float32)
+    head = np.array([1.0, rows, cols, c[0], c[1], c[2], float(hm.x_scale), float(hm.y_scale),
+                     float(hm.height_scale)], np.float32)
+    return np.concatenate([head, data.ravel()])
+
+
+def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_spheres=None, world_mask=None,
+                                  resolution=None):
     """Build collision_context dict expected by cuda-rrtc/jax/prrtc.py.
 
     The robot and its sphere model select the planner build (baked into it); the world
     obstacles are per-call inputs. ``attached_spheres = (joint_frame, spheres [N, 4] xyz+r in
     that frame)`` adds a held object's spheres, checked against the world (not self).
+    ``world_mask`` ([n_fine] bool, valid fine spheres in link order, attached last; default all): spheres checked against
+    the world; the others only enter self-collision (e.g. static base spheres that touch the mounting surface).
+    ``resolution``: edge waypoints per unit of configuration distance (a build option, default 32 = VAMP's
+    per radian); prismatic robots in metres need more (e.g. 128: 8 mm, Anytime GTMP's 2D check spacing).
     """
     sphere_local_full = np.asarray(robot_coll.coll.pose.translation(), dtype=np.float32)
     sphere_radius_full = np.asarray(robot_coll.coll.radius, dtype=np.float32)
@@ -143,6 +169,8 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         joint_per_sphere = np.concatenate((joint_per_sphere, np.full(len(att), frame, np.int32)))
         local_per_sphere = np.concatenate((local_per_sphere, att[:, :3]))
         radius_per_sphere = np.concatenate((radius_per_sphere, att[:, 3]))
+
+    world = np.ones(len(radius_per_sphere), bool) if world_mask is None else np.asarray(world_mask, bool)
 
     # --- Group fine spheres by FK frame and sort so each group is contiguous. ---
     # The CUDA planner can then gate the fine check on a per-group "dirty" flag set by a
@@ -166,6 +194,8 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         group_starts = np.zeros((0,), dtype=np.int64)
         group_ends = np.zeros((0,), dtype=np.int64)
 
+    sphere_world = world[order].astype(np.int32)
+    coarse_world = np.array([sphere_world[s:e].any() for s, e in zip(group_starts, group_ends)], np.int32)
     coarse_sphere_link_idx = sphere_link_idx[group_starts].astype(np.int32)
     fine_link_offsets = np.concatenate(
         (group_starts, [sphere_link_idx.shape[0]])
@@ -242,6 +272,9 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         "fine_link_offsets": fine_link_offsets,
         "coarse_self_pairs": coarse_self_pairs,
         "self_pair_ranges": self_pair_ranges,
+        "sphere_world": sphere_world,  # 0: self-collision only
+        "resolution": resolution,      # None: the build default (32 per unit)
+        "coarse_world": coarse_world,
         **world_geom,
     }
 
