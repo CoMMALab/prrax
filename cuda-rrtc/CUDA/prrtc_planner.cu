@@ -38,7 +38,13 @@ namespace ffi = xla::ffi;
 // arrays are sized to this maximum.
 #define PRRTC_BLOCK_THREADS_MAX 128
 // Max constrained waypoints per edge (granularity); every one needs a thread (W <= blockDim.x).
-#define PRRAX_W_MAX 32
+#define PRRAX_W_MAX PRRTC_BLOCK_THREADS_MAX
+// Gap sweeps also subdivide by tip motion (m per check): a joint step under 1 / PRRAX_RESOLUTION
+// rad had no interior check yet can move the tip several mm, so shortcuts grazed thin walls.
+// 2 mm matches the dense validity check the benchmarks score against (unified_scorer MAX_EE_STEP_M).
+#ifndef PRRAX_EE_STEP_M
+#define PRRAX_EE_STEP_M 0.002f
+#endif
 
 // Block-wide argmin of (v, i), result in every thread: __shfl_down_sync within each warp, then
 // the per-warp minima through shared memory. Strict <, so ties keep the lower thread's entry.
@@ -538,17 +544,27 @@ __device__ __forceinline__ bool prrtc_gap_invalid(const float* prev, const float
     float d2 = 0.f;
     for (int k = 0; k < dim; ++k) { const float e = wp[k] - prev[k]; d2 += e * e; }
     const float gap = sqrtf(d2);
-    const int n = min(PRRAX_GAP_MAX_SUB, max(1, static_cast<int>(ceilf(gap * PRRAX_RESOLUTION))));
+    float T0[grim::robot::n_frames * 7], T1[grim::robot::n_frames * 7];
+    grim::robot::frame_poses(prev, nullptr, T0);
+    grim::robot::frame_poses(wp, nullptr, T1);
+    const int tip_off = (grim::robot::n_frames - 1) * 7 + 4;
+    const float dx = T1[tip_off] - T0[tip_off];
+    const float dy = T1[tip_off + 1] - T0[tip_off + 1];
+    const float dz = T1[tip_off + 2] - T0[tip_off + 2];
+    const float ee_gap = sqrtf(dx * dx + dy * dy + dz * dz);
+    const int n_ee = static_cast<int>(ceilf(ee_gap / PRRAX_EE_STEP_M));
+    const int n = min(PRRAX_GAP_MAX_SUB, max(1, max(static_cast<int>(ceilf(gap * PRRAX_RESOLUTION)), n_ee)));
     const float max_drift2 = 4.f * (gap / n) * (gap / n);
     float x[CONFIG_DIM_MAX], lin[CONFIG_DIM_MAX];
     for (int s = 1; s < n; ++s) {
         const float t = static_cast<float>(s) / n;
         for (int k = 0; k < dim; ++k) x[k] = lin[k] = prev[k] + t * (wp[k] - prev[k]);
+        if (prrtc_config_in_collision(lin, ctx, part, lanes)) return true;
         if (cons) {
             if (!prrax_cons::tsr_project(cons, x, lo, hi)) return true;
             if (prrax_cons::sq_dist(x, lin) >= max_drift2) return true;
+            if (prrtc_config_in_collision(x, ctx, part, lanes)) return true;
         }
-        if (prrtc_config_in_collision(x, ctx, part, lanes)) return true;
     }
     for (int k = 0; k < dim; ++k) x[k] = wp[k];
     return prrtc_config_in_collision(x, ctx, part, lanes);
@@ -879,7 +895,7 @@ __device__ void plan_problem(
     // Collision check of an edge: unconstrained, n = ceil(|delta| * PRRAX_RESOLUTION) waypoints
     // base + (w+1)/n * delta (VAMP/CRAB's resolution; the threads loop over them); constrained,
     // the W projected waypoints in wp_sh with their gap sweeps. Collective; true if any collides.
-    __shared__ int sweep_n_sh[32], sweep_off_sh[33];
+    __shared__ int sweep_n_sh[PRRAX_W_MAX], sweep_off_sh[PRRAX_W_MAX + 1];
 #ifdef PRRAX_EDGE_TRACED
     __shared__ float edge_m_sh[PRRTC_BLOCK_THREADS_MAX];   // mode 4: one margin per waypoint slot
 #endif
@@ -1741,6 +1757,15 @@ __global__ void prrax_shortcut_batch_kernel(
             __syncthreads();
         }
         if (!project && !reached) reached = prrax_cons::sq_dist(cur_sh, tgt_sh) < 1e-12f;
+        if (reached && project && nseg_sh > 0) {
+            if (tid == 0) any_sh = 0;
+            __syncthreads();
+            const float* prev_last = nseg_sh > 1 ? S + (nseg_sh - 2) * dim : a;
+            if (prrtc_gap_invalid(prev_last, b, dim, ctx, tid, blockDim.x,
+                                  constrained ? cons_sh : nullptr, lo, hi)) atomicOr(&any_sh, 1);
+            __syncthreads();
+            if (any_sh) reached = false;
+        }
         if (reached && tid == 0 && nseg_sh > 0)
             for (int d = 0; d < dim; ++d) S[(nseg_sh - 1) * dim + d] = b[d];
         __syncthreads();
@@ -1998,8 +2023,10 @@ static cudaError_t prrax_plan_raw(cudaStream_t stream, const float* inputs, cons
     const size_t wps_size = B.wps_size;
     const int max_path = B.max_path;
     if (!prrax_pool_cur) return cudaErrorInvalidValue;   // no PrraxScratchScope open
+    if (granularity < 1 || granularity > PRRAX_W_MAX) return cudaErrorInvalidValue;
     PlannerPool& g_pool = *prrax_pool_cur;
-    const int threads = 32 * std::max(1, S.warps_per_problem);
+    const int min_warps = (granularity + 31) / 32;
+    const int threads = std::min(PRRTC_BLOCK_THREADS_MAX, 32 * std::max(min_warps, std::max(1, S.warps_per_problem)));
     cudaError_t e = g_pool.reserve(batch, (size_t)4 * batch * max_nodes, threads);
     if (e != cudaSuccess) return e;
 
@@ -2326,8 +2353,10 @@ static cudaError_t prrax_simplify_raw(cudaStream_t stream, const float* inputs, 
     const float* counts_in = in;         in += (size_t)batch * 4;
     const float* cons_in = in;
     if (!prrax_pool_cur) return cudaErrorInvalidValue;   // no PrraxScratchScope open
+    if (granularity < 1 || granularity > PRRAX_W_MAX) return cudaErrorInvalidValue;
     PlannerPool& g_pool = *prrax_pool_cur;
-    const int threads = 32 * std::max(1, warps_per_problem);
+    const int min_warps = (granularity + 31) / 32;
+    const int threads = std::min(PRRTC_BLOCK_THREADS_MAX, 32 * std::max(min_warps, std::max(1, warps_per_problem)));
     cudaError_t e = g_pool.reserve(batch, 1, threads);
     if (e != cudaSuccess) return e;
     BatchLayout L{};
