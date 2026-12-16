@@ -90,7 +90,7 @@ __device__ __forceinline__ float tsr_error(const float* __restrict__ con, const 
 
 
 // Hinged error d of constraint `con` at q (returns |d|^2) and, if jac, Jx = dx/dq [6 x n_q].
-__device__ float tsr_eval(const float* __restrict__ con, const float* __restrict__ cp,
+__device__ __noinline__ float tsr_eval(const float* __restrict__ con, const float* __restrict__ cp,
                           const float* __restrict__ q, float* __restrict__ d, float* __restrict__ Jx,
                           bool jac)
 {
@@ -156,7 +156,7 @@ __device__ __forceinline__ void damped_pinv_apply(const float* Jx, const float* 
 
 // One LM step of constraint `con` at q (in place). Returns |d|^2 before the step and
 // writes the step length to *step_len (0 when already satisfied).
-__device__ float tsr_step(const float* __restrict__ con, const float* __restrict__ cp,
+__device__ __noinline__ float tsr_step(const float* __restrict__ con, const float* __restrict__ cp,
                           float* __restrict__ q, float* step_len)
 {
     constexpr int dim = R::n_q;
@@ -181,7 +181,7 @@ __device__ float tsr_step(const float* __restrict__ con, const float* __restrict
 
 // Project q onto the intersection of the constraints (in place, clamped to the joint limits).
 // Early exit: gives up as soon as *stop < me (another thread's result makes this one moot).
-__device__ bool tsr_project(const float* __restrict__ cp, float* __restrict__ q,
+__device__ __noinline__ bool tsr_project(const float* __restrict__ cp, float* __restrict__ q,
                             const float* __restrict__ lo, const float* __restrict__ hi,
                             const volatile int* stop = nullptr, int me = 0,
                             const volatile int* abort = nullptr)
@@ -245,7 +245,7 @@ __device__ __forceinline__ float hash_normal(unsigned bid, unsigned iter, unsign
  * thread of the block must call it. On success the W (<= blockDim.x) waypoints (the last is
  * the new end) are in wp_sh [W * CONFIG_DIM_MAX] and true is returned (uniformly).
  */
-__device__ bool constrained_extend(const float* __restrict__ cp, const float* q_from,
+__device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, const float* q_from,
                                    const float* q_target, float step,
                                    const float* __restrict__ lo, const float* __restrict__ hi,
                                    float* wp_sh, int* flag_sh, unsigned bid, unsigned call,

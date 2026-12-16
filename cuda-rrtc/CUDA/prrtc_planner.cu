@@ -282,7 +282,7 @@ __device__ __forceinline__ bool check_aborted(const CollisionContext& ctx, int i
 // colldist_from_sdf, exactly as pyroffi's differentiable collision kernel does.
 // The configuration is reported in collision when the accumulated cost is
 // negative — i.e. any geometry lies within `margin` of an obstacle.
-__device__ __forceinline__ bool prrtc_config_in_collision_differentiable(
+__device__ __noinline__ bool prrtc_config_in_collision_differentiable(
     const CollisionContext& ctx,
     const float* __restrict__ T_world
 ) {
@@ -398,7 +398,7 @@ __device__ __forceinline__ bool prrtc_sphere_vs_world(
 // whose coarse sphere reports a possible hit are refined. Sound because each coarse sphere
 // encloses its group's fine spheres, so this returns the same in-collision verdict as the
 // flat binary check — just with far less work on the common (free) path.
-__device__ __forceinline__ bool prrtc_config_in_collision_binary_coarse(
+__device__ __noinline__ bool prrtc_config_in_collision_binary_coarse(
     const CollisionContext& ctx,
     const float* __restrict__ X,   // prrax::fused_frames
     int first, int stride
@@ -474,7 +474,7 @@ __device__ __forceinline__ bool prrtc_config_in_collision_binary_coarse(
 // frames as [t, R] (prrax_gen.cuh: no quaternion round trip, no sphere-free frames), each
 // centre from a table and tested at once against the per-call obstacles. Loops, not unrolled:
 // the planner kernel is i-cache bound (unrolled, it ran 2.5x slower).
-__device__ __forceinline__ bool prrtc_fused_in_collision(const float* cfg, const CollisionContext& ctx,
+__device__ __noinline__ bool prrtc_fused_in_collision(const float* cfg, const CollisionContext& ctx,
                                                          int first, int stride) {
     float X[12 * (prrax::n_fused_frames + 1)];
     prrax::fused_frames(cfg, X);
@@ -498,7 +498,7 @@ __device__ __forceinline__ bool prrtc_fused_in_collision(const float* cfg, const
     return false;
 }
 
-__device__ __forceinline__ bool prrtc_config_in_collision(
+__device__ __noinline__ bool prrtc_config_in_collision(
     const float* cfg,
     const CollisionContext& ctx,
     int part = -1,
@@ -538,7 +538,7 @@ __device__ __forceinline__ bool prrtc_config_in_collision(
 #ifndef PRRAX_SWEEP_LANES
 #define PRRAX_SWEEP_LANES 2
 #endif
-__device__ __forceinline__ bool prrtc_gap_invalid(const float* prev, const float* wp, int dim,
+__device__ __noinline__ bool prrtc_gap_invalid(const float* prev, const float* wp, int dim,
                                                   const CollisionContext& ctx, int part, int lanes,
                                                   const float* cons, const float* lo, const float* hi) {
     float d2 = 0.f;
@@ -577,7 +577,7 @@ __device__ __forceinline__ bool prrtc_gap_invalid(const float* prev, const float
 // spheres of "dirty" links, and self pairs among themselves and bail the whole group on
 // the first hit via a warp-collective vote. Sets *any_collision_sh on any collision.
 // Collective: every block thread must call this (it distributes waypoints across groups).
-__device__ __forceinline__ void prrtc_edge_cc_cooperative(
+__device__ __noinline__ void prrtc_edge_cc_cooperative(
     const float* __restrict__ base,
     const float* __restrict__ delta,
     int dim,
