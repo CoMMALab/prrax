@@ -476,6 +476,131 @@ __device__ __forceinline__ bool prrtc_sphere_vs_world_sq(
     return false;
 }
 
+struct FastWorld {
+    const float* sph;       // [ns * 4]
+    const float* cap;       // [nc * 8] if cap_precomp else [nc * 7]
+    const float* box;       // [nb * 15]
+    const float* hs;        // [nh * 6]
+    const float* dmin_sph;  // [ns] suffix-min distance from origin, or nullptr
+    const float* dmin_cap;  // [nc]
+    const float* dmin_box;  // [nb]
+    int ns, nc, nb, nh;
+    int cap_precomp;        // 1: [p1x,p1y,p1z, vx,vy,vz, inv_len2, r]
+    int use_masks;          // 1: ns,nc,nb,nh <= 32
+    int enabled;
+    const int* solved;
+};
+
+__device__ __forceinline__ bool fw_sphere_hit(const float* obs, float sx, float sy, float sz, float rr) {
+    const float dx = sx - obs[0], dy = sy - obs[1], dz = sz - obs[2];
+    const float rsum = rr + obs[3];
+    return dx * dx + dy * dy + dz * dz <= rsum * rsum;
+}
+
+__device__ __forceinline__ bool fw_cap_hit(const FastWorld& fw, int wc, float sx, float sy, float sz, float rr) {
+    if (fw.cap_precomp) {
+        const float* cap = &fw.cap[wc * 8];
+        const float vx = cap[3], vy = cap[4], vz = cap[5], inv_l2 = cap[6];
+        const float t = fmaxf(0.0f, fminf(1.0f, ((sx - cap[0]) * vx + (sy - cap[1]) * vy + (sz - cap[2]) * vz) * inv_l2));
+        const float dx = sx - (cap[0] + t * vx);
+        const float dy = sy - (cap[1] + t * vy);
+        const float dz = sz - (cap[2] + t * vz);
+        const float rsum = rr + cap[7];
+        return dx * dx + dy * dy + dz * dz <= rsum * rsum;
+    } else {
+        const float* cap = &fw.cap[wc * 7];
+        const float vx = cap[3] - cap[0], vy = cap[4] - cap[1], vz = cap[5] - cap[2];
+        const float len2 = vx * vx + vy * vy + vz * vz;
+        float t = 0.0f;
+        if (len2 > 1e-12f) {
+            t = fmaxf(0.0f, fminf(1.0f, ((sx - cap[0]) * vx + (sy - cap[1]) * vy + (sz - cap[2]) * vz) / len2));
+        }
+        const float dx = sx - (cap[0] + t * vx);
+        const float dy = sy - (cap[1] + t * vy);
+        const float dz = sz - (cap[2] + t * vz);
+        const float rsum = rr + cap[6];
+        return dx * dx + dy * dy + dz * dz <= rsum * rsum;
+    }
+}
+
+__device__ __forceinline__ bool fw_box_hit(const float* box, float sx, float sy, float sz, float rr2) {
+    const float dx = sx - box[0], dy = sy - box[1], dz = sz - box[2];
+    const float p1 = dx * box[3] + dy * box[4] + dz * box[5];
+    const float p2 = dx * box[6] + dy * box[7] + dz * box[8];
+    const float p3 = dx * box[9] + dy * box[10] + dz * box[11];
+    const float mq1 = fmaxf(fabsf(p1) - box[12], 0.0f);
+    const float mq2 = fmaxf(fabsf(p2) - box[13], 0.0f);
+    const float mq3 = fmaxf(fabsf(p3) - box[14], 0.0f);
+    return mq1 * mq1 + mq2 * mq2 + mq3 * mq3 <= rr2;
+}
+
+__device__ __forceinline__ bool fw_hs_hit(const float* hs, float sx, float sy, float sz, float rr) {
+    return (sx - hs[3]) * hs[0] + (sy - hs[4]) * hs[1] + (sz - hs[5]) * hs[2] <= rr;
+}
+
+__device__ __forceinline__ bool fw_sphere_vs_all(const FastWorld& fw, float sx, float sy, float sz, float rr) {
+    const float c2 = sx * sx + sy * sy + sz * sz;
+    const float rr2 = rr * rr;
+    for (int ws = 0; ws < fw.ns; ++ws) {
+        if (fw.dmin_sph) {
+            const float d = fw.dmin_sph[ws] - rr;
+            if (d > 0.0f && d * d > c2) break;
+        }
+        if (fw_sphere_hit(&fw.sph[ws * 4], sx, sy, sz, rr)) return true;
+    }
+    for (int wc = 0; wc < fw.nc; ++wc) {
+        if (fw.dmin_cap) {
+            const float d = fw.dmin_cap[wc] - rr;
+            if (d > 0.0f && d * d > c2) break;
+        }
+        if (fw_cap_hit(fw, wc, sx, sy, sz, rr)) return true;
+    }
+    for (int wb = 0; wb < fw.nb; ++wb) {
+        if (fw.dmin_box) {
+            const float d = fw.dmin_box[wb] - rr;
+            if (d > 0.0f && d * d > c2) break;
+        }
+        if (fw_box_hit(&fw.box[wb * 15], sx, sy, sz, rr2)) return true;
+    }
+    for (int wh = 0; wh < fw.nh; ++wh) {
+        if (fw_hs_hit(&fw.hs[wh * 6], sx, sy, sz, rr)) return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ void fw_coarse_masks(
+    const FastWorld& fw, float sx, float sy, float sz, float rr,
+    uint32_t& ms, uint32_t& mc, uint32_t& mb, uint32_t& mh
+) {
+    ms = mc = mb = mh = 0u;
+    const float c2 = sx * sx + sy * sy + sz * sz;
+    const float rr2 = rr * rr;
+    for (int ws = 0; ws < fw.ns; ++ws) {
+        if (fw.dmin_sph) {
+            const float d = fw.dmin_sph[ws] - rr;
+            if (d > 0.0f && d * d > c2) break;
+        }
+        if (fw_sphere_hit(&fw.sph[ws * 4], sx, sy, sz, rr)) ms |= (1u << ws);
+    }
+    for (int wc = 0; wc < fw.nc; ++wc) {
+        if (fw.dmin_cap) {
+            const float d = fw.dmin_cap[wc] - rr;
+            if (d > 0.0f && d * d > c2) break;
+        }
+        if (fw_cap_hit(fw, wc, sx, sy, sz, rr)) mc |= (1u << wc);
+    }
+    for (int wb = 0; wb < fw.nb; ++wb) {
+        if (fw.dmin_box) {
+            const float d = fw.dmin_box[wb] - rr;
+            if (d > 0.0f && d * d > c2) break;
+        }
+        if (fw_box_hit(&fw.box[wb * 15], sx, sy, sz, rr2)) mb |= (1u << wb);
+    }
+    for (int wh = 0; wh < fw.nh; ++wh) {
+        if (fw_hs_hit(&fw.hs[wh * 6], sx, sy, sz, rr)) mh |= (1u << wh);
+    }
+}
+
 __device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mask) {
     int s = 0;
     if ((threadIdx.x & 31) == 0) s = volatile_load(solved);
@@ -486,13 +611,13 @@ __device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mas
 // All lanes in `lane_mask` enter together; returns 0 (free), 1 (env hit), 2 (self hit), 3 (aborted).
 __device__ __noinline__ int prrtc_fkcc_warp(
     const float* __restrict__ cfg,
-    const CollisionContext& ctx,
+    const FastWorld& fw,
     unsigned lane_mask
 #ifdef PRRAX_STATS
     , unsigned long long* c_fk, unsigned long long* c_env, unsigned long long* c_self
 #endif
 ) {
-    if (!ctx.enabled) return 0;
+    if (!fw.enabled) return 0;
 #ifdef PRRAX_STATS
     const int is_l0 = ((threadIdx.x & 31) == 0);
     unsigned long long t0 = is_l0 ? (unsigned long long)clock64() : 0ull;
@@ -503,34 +628,106 @@ __device__ __noinline__ int prrtc_fkcc_warp(
     unsigned long long t1 = is_l0 ? (unsigned long long)clock64() : 0ull;
     if (is_l0) *c_fk += (t1 - t0);
 #endif
-    if (ctx.solved && warp_solved(ctx.solved, lane_mask)) return 3;
+    if (fw.solved && warp_solved(fw.solved, lane_mask)) return 3;
 
     if constexpr (prrax::coarse_enabled) {
         float cc[prrax::n_coarse][3];
         for (int k = prrax::n_coarse - 1; k >= 0; --k) {
-            if (((k & 1) == 0) && k < prrax::n_coarse - 1 && ctx.solved && warp_solved(ctx.solved, lane_mask)) {
+            if (((k & 1) == 0) && k < prrax::n_coarse - 1 && fw.solved && warp_solved(fw.solved, lane_mask)) {
 #ifdef PRRAX_STATS
                 if (is_l0) *c_env += ((unsigned long long)clock64() - t1);
 #endif
                 return 3;
             }
             prrax::fused_coarse_centre(X, k, cc[k]);
+            uint32_t ms = 0u, mc = 0u, mb = 0u, mh = 0u;
             bool near = false;
             if (prrax::kCoarseWorld[k]) {
-                near = prrtc_sphere_vs_world_sq(ctx, cc[k][0], cc[k][1], cc[k][2], prrax::kCoarseRadius[k]);
+                if (fw.use_masks) {
+                    fw_coarse_masks(fw, cc[k][0], cc[k][1], cc[k][2], prrax::kCoarseRadius[k], ms, mc, mb, mh);
+                    near = ((ms | mc | mb | mh) != 0u);
+                } else {
+                    near = fw_sphere_vs_all(fw, cc[k][0], cc[k][1], cc[k][2], prrax::kCoarseRadius[k]);
+                }
             }
             if (__any_sync(lane_mask, near)) {
                 bool hit = false;
                 if (near) {
                     const int s = prrax::kFineOffsets[k];
                     const int e = prrax::kFineOffsets[k + 1];
-                    for (int rs = e - 1; rs >= s; --rs) {
-                        if (!prrax::kSphereWorld[rs]) continue;
-                        float wp[3];
-                        prrax::fused_centre(X, rs, wp);
-                        if (prrtc_sphere_vs_world_sq(ctx, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs])) {
-                            hit = true;
-                            break;
+                    if (fw.use_masks) {
+                        // Box-local link transform via mantis-traced prrax::box_local_frame when >= 3 spheres
+                        if (mb != 0u && (e - s) >= 3) {
+                            const float* T_link = X + 12 * static_cast<int>(prrax::kFusedCoarse[5 * k]);
+                            uint32_t bm = mb;
+                            while (bm) {
+                                const int wb = __ffs(bm) - 1;
+                                bm &= bm - 1;
+                                const float* box = &fw.box[wb * 15];
+                                float X_bl[12];
+                                prrax::box_local_frame(T_link, box, X_bl);
+                                const float hx = box[12], hy = box[13], hz = box[14];
+                                for (int rs = e - 1; rs >= s; --rs) {
+                                    if (!prrax::kSphereWorld[rs]) continue;
+                                    const float* fs = &prrax::kFusedSphere[5 * rs];
+                                    const float lx = fs[1], ly = fs[2], lz = fs[3], rr = fs[4];
+                                    const float px = X_bl[0] + X_bl[3] * lx + X_bl[6] * ly + X_bl[9] * lz;
+                                    const float py = X_bl[1] + X_bl[4] * lx + X_bl[7] * ly + X_bl[10] * lz;
+                                    const float pz = X_bl[2] + X_bl[5] * lx + X_bl[8] * ly + X_bl[11] * lz;
+                                    const float mq1 = fmaxf(fabsf(px) - hx, 0.0f);
+                                    const float mq2 = fmaxf(fabsf(py) - hy, 0.0f);
+                                    const float mq3 = fmaxf(fabsf(pz) - hz, 0.0f);
+                                    if (mq1 * mq1 + mq2 * mq2 + mq3 * mq3 <= rr * rr) {
+                                        hit = true;
+                                        break;
+                                    }
+                                }
+                                if (hit) break;
+                            }
+                            mb = 0u;
+                        }
+                        if (!hit && (ms | mc | mb | mh) != 0u) {
+                            for (int rs = e - 1; rs >= s; --rs) {
+                                if (!prrax::kSphereWorld[rs]) continue;
+                                float wp[3];
+                                prrax::fused_centre(X, rs, wp);
+                                const float rr = prrax::kSphereRadius[rs];
+                                const float rr2 = rr * rr;
+                                uint32_t m = mb;
+                                while (m) {
+                                    const int wb = __ffs(m) - 1; m &= m - 1;
+                                    if (fw_box_hit(&fw.box[wb * 15], wp[0], wp[1], wp[2], rr2)) { hit = true; break; }
+                                }
+                                if (hit) break;
+                                m = mc;
+                                while (m) {
+                                    const int wc = __ffs(m) - 1; m &= m - 1;
+                                    if (fw_cap_hit(fw, wc, wp[0], wp[1], wp[2], rr)) { hit = true; break; }
+                                }
+                                if (hit) break;
+                                m = ms;
+                                while (m) {
+                                    const int ws = __ffs(m) - 1; m &= m - 1;
+                                    if (fw_sphere_hit(&fw.sph[ws * 4], wp[0], wp[1], wp[2], rr)) { hit = true; break; }
+                                }
+                                if (hit) break;
+                                m = mh;
+                                while (m) {
+                                    const int wh = __ffs(m) - 1; m &= m - 1;
+                                    if (fw_hs_hit(&fw.hs[wh * 6], wp[0], wp[1], wp[2], rr)) { hit = true; break; }
+                                }
+                                if (hit) break;
+                            }
+                        }
+                    } else {
+                        for (int rs = e - 1; rs >= s; --rs) {
+                            if (!prrax::kSphereWorld[rs]) continue;
+                            float wp[3];
+                            prrax::fused_centre(X, rs, wp);
+                            if (fw_sphere_vs_all(fw, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs])) {
+                                hit = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -547,7 +744,7 @@ __device__ __noinline__ int prrtc_fkcc_warp(
         if (is_l0) *c_env += (t2 - t1);
 #endif
         for (int p = prrax::n_coarse_self_pairs - 1; p >= 0; --p) {
-            if (((p & 3) == 0) && ctx.solved && warp_solved(ctx.solved, lane_mask)) {
+            if (((p & 3) == 0) && fw.solved && warp_solved(fw.solved, lane_mask)) {
 #ifdef PRRAX_STATS
                 if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
 #endif
@@ -624,7 +821,7 @@ __device__ __noinline__ int prrtc_fkcc_warp(
             if (prrax::kSphereWorld[rs]) {
                 float wp[3];
                 prrax::fused_centre(X, rs, wp);
-                hit = prrtc_sphere_vs_world_sq(ctx, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs]);
+                hit = fw_sphere_vs_all(fw, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs]);
             }
             if (__any_sync(lane_mask, hit)) {
 #ifdef PRRAX_STATS
@@ -1860,10 +2057,10 @@ prrax_plan_fast_kernel(
     unsigned int call_seed = 0u)
 {
     constexpr int NQ = grim::robot::n_q;
-    constexpr int SMEM_MAX_SPH = 16;
+    constexpr int SMEM_MAX_SPH = 32;
     constexpr int SMEM_MAX_CAP = 32;
     constexpr int SMEM_MAX_BOX = 32;
-    constexpr int SMEM_MAX_HS  = 8;
+    constexpr int SMEM_MAX_HS  = 16;
 
     const int tid = threadIdx.x;
     const int bid = blockIdx.x;
@@ -1899,16 +2096,21 @@ prrax_plan_fast_kernel(
 #endif
 
     __shared__ float smem_sph[SMEM_MAX_SPH * 4];
-    __shared__ float smem_cap[SMEM_MAX_CAP * 7];
+    __shared__ float smem_cap[SMEM_MAX_CAP * 8];
     __shared__ float smem_box[SMEM_MAX_BOX * 15];
     __shared__ float smem_hs[SMEM_MAX_HS * 6];
+    __shared__ float smem_dmin_sph[SMEM_MAX_SPH];
+    __shared__ float smem_dmin_cap[SMEM_MAX_CAP];
+    __shared__ float smem_dmin_box[SMEM_MAX_BOX];
     __shared__ float lo_sh[NQ], hi_sh[NQ];
     __shared__ float sample_sh[NQ], near_sh[NQ], cand_sh[NQ], delta_sh[NQ], curr_sh[NQ], vec_sh[NQ];
 
     float cp_shift = 0.0f;
+    for (int d = tid; d < NQ; d += 32) {
+        lo_sh[d] = min_vals[d];
+        hi_sh[d] = max_vals[d];
+    }
     if (tid < NQ) {
-        lo_sh[tid] = min_vals[tid];
-        hi_sh[tid] = max_vals[tid];
         cp_shift = cp_shift_hash(static_cast<unsigned int>(bid), static_cast<unsigned int>(tid), call_seed);
     }
     __syncwarp();
@@ -1933,7 +2135,7 @@ prrax_plan_fast_kernel(
         unsigned long long* t_start = L.t_start + p;
         unsigned long long* t_end   = L.t_end + p;
 
-        // Build per-problem CollisionContext, caching obstacles in shared memory when they fit.
+        // Build per-problem FastWorld, caching obstacles + exact suffix-min origin distances in smem.
         const float* counts = L.counts + p * 4;
         const int ns = static_cast<int>(counts[0]);
         const int nc = static_cast<int>(counts[1]);
@@ -1944,26 +2146,77 @@ prrax_plan_fast_kernel(
         const float* g_box = L.w_box + (size_t)p * L.max_w[2] * 15;
         const float* g_hs  = L.w_hs  + (size_t)p * L.max_w[3] * 6;
 
-        if (ns <= SMEM_MAX_SPH) for (int i = tid; i < ns * 4; i += 32) smem_sph[i] = g_sph[i];
-        if (nc <= SMEM_MAX_CAP) for (int i = tid; i < nc * 7; i += 32) smem_cap[i] = g_cap[i];
-        if (nb <= SMEM_MAX_BOX) for (int i = tid; i < nb * 15; i += 32) smem_box[i] = g_box[i];
-        if (nh <= SMEM_MAX_HS)  for (int i = tid; i < nh * 6; i += 32) smem_hs[i]  = g_hs[i];
+        const bool sph_sm = (ns > 0 && ns <= SMEM_MAX_SPH);
+        const bool cap_sm = (nc > 0 && nc <= SMEM_MAX_CAP);
+        const bool box_sm = (nb > 0 && nb <= SMEM_MAX_BOX);
+        const bool hs_sm  = (nh > 0 && nh <= SMEM_MAX_HS);
+
+        if (sph_sm) {
+            for (int i = tid; i < ns * 4; i += 32) smem_sph[i] = g_sph[i];
+            __syncwarp();
+            if (tid < ns) {
+                const float* o = &smem_sph[tid * 4];
+                const float d = sqrtf(o[0]*o[0] + o[1]*o[1] + o[2]*o[2]) - o[3] - 1e-5f;
+                smem_dmin_sph[tid] = fmaxf(0.0f, d);
+            }
+            __syncwarp();
+            if (tid == 0) {
+                for (int i = ns - 2; i >= 0; --i) smem_dmin_sph[i] = fminf(smem_dmin_sph[i], smem_dmin_sph[i + 1]);
+            }
+        }
+        if (cap_sm) {
+            if (tid < nc) {
+                const float* c = &g_cap[tid * 7];
+                float* dst = &smem_cap[tid * 8];
+                const float vx = c[3] - c[0], vy = c[4] - c[1], vz = c[5] - c[2];
+                const float len2 = vx * vx + vy * vy + vz * vz;
+                const float inv_l2 = (len2 > 1e-12f) ? (1.0f / len2) : 0.0f;
+                dst[0] = c[0]; dst[1] = c[1]; dst[2] = c[2];
+                dst[3] = vx;   dst[4] = vy;   dst[5] = vz;
+                dst[6] = inv_l2; dst[7] = c[6];
+                const float t = fmaxf(0.0f, fminf(1.0f, -(c[0]*vx + c[1]*vy + c[2]*vz) * inv_l2));
+                const float cx = c[0] + t * vx, cy = c[1] + t * vy, cz = c[2] + t * vz;
+                const float d = sqrtf(cx*cx + cy*cy + cz*cz) - c[6] - 1e-5f;
+                smem_dmin_cap[tid] = fmaxf(0.0f, d);
+            }
+            __syncwarp();
+            if (tid == 0) {
+                for (int i = nc - 2; i >= 0; --i) smem_dmin_cap[i] = fminf(smem_dmin_cap[i], smem_dmin_cap[i + 1]);
+            }
+        }
+        if (box_sm) {
+            for (int i = tid; i < nb * 15; i += 32) smem_box[i] = g_box[i];
+            __syncwarp();
+            if (tid < nb) {
+                const float* b = &smem_box[tid * 15];
+                const float p1 = fabsf(b[0]*b[3] + b[1]*b[4] + b[2]*b[5]) - b[12];
+                const float p2 = fabsf(b[0]*b[6] + b[1]*b[7] + b[2]*b[8]) - b[13];
+                const float p3 = fabsf(b[0]*b[9] + b[1]*b[10] + b[2]*b[11]) - b[14];
+                const float mq1 = fmaxf(p1, 0.0f), mq2 = fmaxf(p2, 0.0f), mq3 = fmaxf(p3, 0.0f);
+                const float d = sqrtf(mq1*mq1 + mq2*mq2 + mq3*mq3) - 1e-5f;
+                smem_dmin_box[tid] = fmaxf(0.0f, d);
+            }
+            __syncwarp();
+            if (tid == 0) {
+                for (int i = nb - 2; i >= 0; --i) smem_dmin_box[i] = fminf(smem_dmin_box[i], smem_dmin_box[i + 1]);
+            }
+        }
+        if (hs_sm) for (int i = tid; i < nh * 6; i += 32) smem_hs[i] = g_hs[i];
         __syncwarp();
 
-        CollisionContext ctx;
-        ctx.world_spheres    = (ns <= SMEM_MAX_SPH) ? smem_sph : g_sph;
-        ctx.world_capsules   = (nc <= SMEM_MAX_CAP) ? smem_cap : g_cap;
-        ctx.world_boxes      = (nb <= SMEM_MAX_BOX) ? smem_box : g_box;
-        ctx.world_halfspaces = (nh <= SMEM_MAX_HS)  ? smem_hs  : g_hs;
-        ctx.n_world_spheres    = ns;
-        ctx.n_world_capsules   = nc;
-        ctx.n_world_boxes      = nb;
-        ctx.n_world_halfspaces = nh;
-        ctx.heightmap = nullptr;
-        ctx.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0 || prrax::n_ungated_self_pairs > 0)) ? 1 : 0;
-        ctx.collision_mode = 2;
-        ctx.collision_margin = 0.0f;
-        ctx.solved = solved;
+        FastWorld fw;
+        fw.sph = sph_sm ? smem_sph : g_sph;
+        fw.cap = cap_sm ? smem_cap : g_cap;
+        fw.box = box_sm ? smem_box : g_box;
+        fw.hs  = hs_sm  ? smem_hs  : g_hs;
+        fw.dmin_sph = sph_sm ? smem_dmin_sph : nullptr;
+        fw.dmin_cap = cap_sm ? smem_dmin_cap : nullptr;
+        fw.dmin_box = box_sm ? smem_dmin_box : nullptr;
+        fw.ns = ns; fw.nc = nc; fw.nb = nb; fw.nh = nh;
+        fw.cap_precomp = cap_sm ? 1 : 0;
+        fw.use_masks = (ns <= 32 && nc <= 32 && nb <= 32 && nh <= 32) ? 1 : 0;
+        fw.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0 || prrax::n_ungated_self_pairs > 0)) ? 1 : 0;
+        fw.solved = solved;
 
         auto warp_argmin = [&](float& v, int& idx) {
             #pragma unroll
@@ -1993,9 +2246,9 @@ prrax_plan_fast_kernel(
                     #pragma unroll
                     for (int d = 0; d < NQ; ++d) x[d] = base[d] + t * delta[d];
 #ifdef PRRAX_STATS
-                    rc = prrtc_fkcc_warp(x, ctx, mask, &st_cyc_fk, &st_cyc_env, &st_cyc_self);
+                    rc = prrtc_fkcc_warp(x, fw, mask, &st_cyc_fk, &st_cyc_env, &st_cyc_self);
 #else
-                    rc = prrtc_fkcc_warp(x, ctx, mask);
+                    rc = prrtc_fkcc_warp(x, fw, mask);
 #endif
                 }
                 if (__any_sync(0xffffffffu, rc != 0)) {

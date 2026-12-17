@@ -108,11 +108,39 @@ def world_obstacles_to_exact(obstacles) -> dict[str, np.ndarray]:
             return np.concatenate(arrs, axis=0).astype(np.float32)
         return np.zeros((0, cols), dtype=np.float32)
 
+    ws = _concat_or_empty(spheres, 4)
+    wc = _concat_or_empty(capsules, 7)
+    wb = _concat_or_empty(boxes, 15)
+    wh = _concat_or_empty(halfspaces, 6)
+
+    # Sort spheres, capsules, and boxes by ascending exact distance from the world origin
+    # so the CUDA kernel's triangle-inequality cutoff (|c| + r < dmin) breaks as early as possible.
+    if ws.shape[0] > 1:
+        d = np.maximum(0.0, np.linalg.norm(ws[:, :3], axis=1) - ws[:, 3])
+        ws = ws[np.argsort(d, kind="stable")]
+    if wc.shape[0] > 1:
+        p1, p2, r = wc[:, :3], wc[:, 3:6], wc[:, 6]
+        v = p2 - p1
+        len2 = np.sum(v * v, axis=1)
+        t = np.where(len2 > 1e-12, np.clip(-np.sum(p1 * v, axis=1) / np.maximum(len2, 1e-12), 0.0, 1.0), 0.0)
+        closest = p1 + t[:, None] * v
+        d = np.maximum(0.0, np.linalg.norm(closest, axis=1) - r)
+        wc = wc[np.argsort(d, kind="stable")]
+    if wb.shape[0] > 1:
+        c = wb[:, :3]
+        a1, a2, a3, hl = wb[:, 3:6], wb[:, 6:9], wb[:, 9:12], wb[:, 12:15]
+        p1 = np.abs(np.sum(c * a1, axis=1)) - hl[:, 0]
+        p2 = np.abs(np.sum(c * a2, axis=1)) - hl[:, 1]
+        p3 = np.abs(np.sum(c * a3, axis=1)) - hl[:, 2]
+        mq = np.stack([np.maximum(p1, 0.0), np.maximum(p2, 0.0), np.maximum(p3, 0.0)], axis=1)
+        d = np.linalg.norm(mq, axis=1)
+        wb = wb[np.argsort(d, kind="stable")]
+
     return {
-        "world_spheres": _concat_or_empty(spheres, 4),
-        "world_capsules": _concat_or_empty(capsules, 7),
-        "world_boxes": _concat_or_empty(boxes, 15),
-        "world_halfspaces": _concat_or_empty(halfspaces, 6),
+        "world_spheres": ws,
+        "world_capsules": wc,
+        "world_boxes": wb,
+        "world_halfspaces": wh,
     }
 
 

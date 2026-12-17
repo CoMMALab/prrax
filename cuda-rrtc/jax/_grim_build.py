@@ -121,6 +121,7 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
         todo = {algs.tsr_step(i): {"frame": mr.joint_names[j]} for i, j in enumerate(ee_joints)}
         if frames:
             todo[algs.sphere_frames()] = {"frames": tuple(mr.joint_names[j] for j in frames)}
+            todo[algs.box_local_frame()] = {}
         variants = {mantis.resolve(a).name: [mantis.Variant("thread")] for a in todo}
         if edge is not None:
             tier, P, warps, mw = edge
@@ -186,6 +187,23 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
         out[:, 0] = np.array([slot.get(int(round(j)), nf) for j in arr[:, 0]], np.float32)
         return out
 
+    box_local_fn = (
+        "__device__ __forceinline__ void box_local_frame(const float* X_link, const float* box, float* X_bl) {\n"
+        "    mantis::robots::prrax_spheres::prrax_box_local_frame_thread<float>(X_link, box, X_bl);\n"
+        "}\n"
+    ) if frames else (
+        "__device__ __forceinline__ void box_local_frame(const float* X_link, const float* box, float* X_bl) {\n"
+        "    const float dx = X_link[0] - box[0], dy = X_link[1] - box[1], dz = X_link[2] - box[2];\n"
+        "    for (int r = 0; r < 3; ++r) {\n"
+        "        const float* a = box + 3 + 3 * r;\n"
+        "        X_bl[r] = a[0] * dx + a[1] * dy + a[2] * dz;\n"
+        "        for (int c = 0; c < 3; ++c) {\n"
+        "            const float* col = X_link + 3 + 3 * c;\n"
+        "            X_bl[3 + 3 * c + r] = a[0] * col[0] + a[1] * col[1] + a[2] * col[2];\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
     return (src + "namespace prrax {\n"
             f"constexpr int n_fused_frames = {nf};\n"
             + _table(space, "float", "kFusedSphere", table(link, local, t["sphere_radius"]))
@@ -202,6 +220,7 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
             "}\n"
             "__device__ __forceinline__ void fused_centre(const float* X, int s, float* p) { fused_point(X, &kFusedSphere[5 * s], p); }\n"
             "__device__ __forceinline__ void fused_coarse_centre(const float* X, int k, float* p) { fused_point(X, &kFusedCoarse[5 * k], p); }\n"
+            + box_local_fn
             + tsr + "}  // namespace prrax\n")
 
 

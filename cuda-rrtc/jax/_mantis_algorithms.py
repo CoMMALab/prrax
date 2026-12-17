@@ -78,6 +78,29 @@ def sphere_frames():
     return prrax_sphere_frames
 
 
+def box_local_frame():
+    """Transform a link frame ``X_link = [t_l (3), R_l col-major (9)]`` into a box's local frame
+    ``box = [c_b (3), a1 (3), a2 (3), a3 (3), hl (3)]``: returns ``[t_bl (3), R_bl col-major (9)]``
+    where ``t_bl = R_b^T (t_l - c_b)`` and ``R_bl = R_b^T R_l`` (exact)."""
+    @mantis.algorithm(
+        inputs=(("X_link", lambda o: 12), ("box", lambda o: 15)),
+        outputs=("X_bl",),
+        name="prrax_box_local_frame",
+        register=False,
+    )
+    def prrax_box_local_frame(robot, X_link, box):
+        dx = [X_link[i] - box[i] for i in range(3)]
+        axes = [[box[3 + 3 * r + k] for k in range(3)] for r in range(3)]
+        t_bl = [axes[r][0] * dx[0] + axes[r][1] * dx[1] + axes[r][2] * dx[2] for r in range(3)]
+        R_bl = []
+        for c in range(3):
+            col = [X_link[3 + 3 * c + k] for k in range(3)]
+            for r in range(3):
+                R_bl.append(axes[r][0] * col[0] + axes[r][1] * col[1] + axes[r][2] * col[2])
+        return t_bl + R_bl
+    return prrax_box_local_frame
+
+
 def tsr_step(i: int):
     @mantis.algorithm(inputs=("q", ("con", lambda o: N_CON), ("lam", lambda o: 1)), outputs=("e2", "g"),
                       name=f"prrax_tsr_step_{i}", register=False)
