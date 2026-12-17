@@ -118,6 +118,25 @@ extern "C" __attribute__((visibility("default"))) float prrax_last_kernel_event_
     cudaEventSynchronize(g_prrax_ev1);
     float ms = -1.f; cudaEventElapsedTime(&ms, g_prrax_ev0, g_prrax_ev1); return ms;
 }
+#ifdef PRRAX_STATS
+static unsigned long long* g_prrax_d_stats = nullptr;
+static inline unsigned long long* prrax_stats_prepare(cudaStream_t st) {
+    if (!g_prrax_d_stats) cudaMalloc(&g_prrax_d_stats, 14 * sizeof(unsigned long long));
+    cudaMemsetAsync(g_prrax_d_stats, 0, 14 * sizeof(unsigned long long), st);
+    return g_prrax_d_stats;
+}
+extern "C" __attribute__((visibility("default"))) int prrax_get_last_stats(unsigned long long* out) {
+    if (!g_prrax_d_stats || !out) return 0;
+    cudaDeviceSynchronize();
+    cudaMemcpy(out, g_prrax_d_stats, 14 * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
+    return 1;
+}
+#else
+extern "C" __attribute__((visibility("default"))) int prrax_get_last_stats(unsigned long long* out) {
+    (void)out;
+    return 0;
+}
+#endif
 __device__ __forceinline__ unsigned long long globaltimer_ns() {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -418,15 +437,26 @@ __device__ __forceinline__ bool prrtc_sphere_vs_world_sq(
 }
 
 // Warp-cooperative tip-to-root coarse->fine binary collision check (1 thread per waypoint).
-// All lanes in `lane_mask` enter together; as soon as any lane hits, all return true.
-__device__ __noinline__ bool prrtc_fkcc_warp(
+// All lanes in `lane_mask` enter together; returns 0 (free), 1 (env hit), 2 (self hit), 3 (aborted).
+__device__ __noinline__ int prrtc_fkcc_warp(
     const float* __restrict__ cfg,
     const CollisionContext& ctx,
     unsigned lane_mask
+#ifdef PRRAX_STATS
+    , unsigned long long* c_fk, unsigned long long* c_env, unsigned long long* c_self
+#endif
 ) {
-    if (!ctx.enabled) return false;
+    if (!ctx.enabled) return 0;
+#ifdef PRRAX_STATS
+    const int is_l0 = ((threadIdx.x & 31) == 0);
+    unsigned long long t0 = is_l0 ? (unsigned long long)clock64() : 0ull;
+#endif
     float X[12 * (prrax::n_fused_frames + 1)];
     prrax::fused_frames(cfg, X);
+#ifdef PRRAX_STATS
+    unsigned long long t1 = is_l0 ? (unsigned long long)clock64() : 0ull;
+    if (is_l0) *c_fk += (t1 - t0);
+#endif
 
     if constexpr (prrax::coarse_enabled) {
         float cc[prrax::n_coarse][3];
@@ -451,9 +481,18 @@ __device__ __noinline__ bool prrtc_fkcc_warp(
                         }
                     }
                 }
-                if (__any_sync(lane_mask, hit)) return true;
+                if (__any_sync(lane_mask, hit)) {
+#ifdef PRRAX_STATS
+                    if (is_l0) *c_env += ((unsigned long long)clock64() - t1);
+#endif
+                    return 1;
+                }
             }
         }
+#ifdef PRRAX_STATS
+        unsigned long long t2 = is_l0 ? (unsigned long long)clock64() : 0ull;
+        if (is_l0) *c_env += (t2 - t1);
+#endif
         for (int p = prrax::n_coarse_self_pairs - 1; p >= 0; --p) {
             const int ci = prrax::kCoarseSelfPairs[p * 2 + 0];
             const int cj = prrax::kCoarseSelfPairs[p * 2 + 1];
@@ -481,10 +520,18 @@ __device__ __noinline__ bool prrtc_fkcc_warp(
                         }
                     }
                 }
-                if (__any_sync(lane_mask, hit)) return true;
+                if (__any_sync(lane_mask, hit)) {
+#ifdef PRRAX_STATS
+                    if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
+#endif
+                    return 2;
+                }
             }
         }
-        return false;
+#ifdef PRRAX_STATS
+        if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
+#endif
+        return 0;
     } else {
         for (int rs = prrax::n_spheres - 1; rs >= 0; --rs) {
             bool hit = false;
@@ -493,8 +540,17 @@ __device__ __noinline__ bool prrtc_fkcc_warp(
                 prrax::fused_centre(X, rs, wp);
                 hit = prrtc_sphere_vs_world_sq(ctx, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs]);
             }
-            if (__any_sync(lane_mask, hit)) return true;
+            if (__any_sync(lane_mask, hit)) {
+#ifdef PRRAX_STATS
+                if (is_l0) *c_env += ((unsigned long long)clock64() - t1);
+#endif
+                return 1;
+            }
         }
+#ifdef PRRAX_STATS
+        unsigned long long t2 = is_l0 ? (unsigned long long)clock64() : 0ull;
+        if (is_l0) *c_env += (t2 - t1);
+#endif
         for (int k = prrax::n_self_pairs - 1; k >= 0; --k) {
             const int i = prrax::kSelfPairs[2 * k], j = prrax::kSelfPairs[2 * k + 1];
             float a[3], b[3];
@@ -502,9 +558,17 @@ __device__ __noinline__ bool prrtc_fkcc_warp(
             prrax::fused_centre(X, j, b);
             const float ex = a[0] - b[0], ey = a[1] - b[1], ez = a[2] - b[2];
             const float rs = prrax::kSphereRadius[i] + prrax::kSphereRadius[j];
-            if (__any_sync(lane_mask, ex * ex + ey * ey + ez * ez <= rs * rs)) return true;
+            if (__any_sync(lane_mask, ex * ex + ey * ey + ez * ez <= rs * rs)) {
+#ifdef PRRAX_STATS
+                if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
+#endif
+                return 2;
+            }
         }
-        return false;
+#ifdef PRRAX_STATS
+        if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
+#endif
+        return 0;
     }
 }
 
@@ -1681,7 +1745,8 @@ prrax_plan_fast_kernel(
     int max_path, int max_iterations, float step_size, int num_new_samples,
     int balance_mode, float tree_ratio, int dynamic_domain,
     float dd_alpha, float dd_radius, float dd_min_radius,
-    float* __restrict__ meta_out = nullptr, int meta_stride = 0)
+    float* __restrict__ meta_out = nullptr, int meta_stride = 0,
+    unsigned long long* __restrict__ stats_out = nullptr)
 {
     constexpr int NQ = grim::robot::n_q;
     constexpr int SMEM_MAX_SPH = 16;
@@ -1691,6 +1756,36 @@ prrax_plan_fast_kernel(
 
     const int tid = threadIdx.x;
     const int bid = blockIdx.x;
+#ifdef PRRAX_STATS
+    unsigned long long st_t_enter = (tid == 0) ? (unsigned long long)clock64() : 0ull;
+    unsigned long long st_ext_att = 0, st_ext_rej_env = 0, st_ext_rej_self = 0;
+    unsigned long long st_conn_hops = 0, st_conn_rej = 0, st_nodes_added = 0, st_block_iters = 0;
+    unsigned long long st_cyc_sample = 0, st_cyc_nn = 0, st_cyc_fk = 0;
+    unsigned long long st_cyc_env = 0, st_cyc_self = 0, st_cyc_append = 0;
+    auto flush_stats = [&]() {
+        if (tid == 0 && stats_out != nullptr) {
+            unsigned long long tot = (unsigned long long)clock64() - st_t_enter;
+            unsigned long long accounted = st_cyc_sample + st_cyc_nn + st_cyc_fk + st_cyc_env + st_cyc_self + st_cyc_append;
+            unsigned long long st_cyc_other = (tot > accounted) ? (tot - accounted) : 0ull;
+            atomicAdd(&stats_out[0],  st_ext_att);
+            atomicAdd(&stats_out[1],  st_ext_rej_env);
+            atomicAdd(&stats_out[2],  st_ext_rej_self);
+            atomicAdd(&stats_out[3],  st_conn_hops);
+            atomicAdd(&stats_out[4],  st_conn_rej);
+            atomicAdd(&stats_out[5],  st_nodes_added);
+            atomicAdd(&stats_out[6],  st_block_iters);
+            atomicAdd(&stats_out[7],  st_cyc_sample);
+            atomicAdd(&stats_out[8],  st_cyc_nn);
+            atomicAdd(&stats_out[9],  st_cyc_fk);
+            atomicAdd(&stats_out[10], st_cyc_env);
+            atomicAdd(&stats_out[11], st_cyc_self);
+            atomicAdd(&stats_out[12], st_cyc_append);
+            atomicAdd(&stats_out[13], st_cyc_other);
+        }
+    };
+#else
+    (void)stats_out;
+#endif
 
     __shared__ float smem_sph[SMEM_MAX_SPH * 4];
     __shared__ float smem_cap[SMEM_MAX_CAP * 7];
@@ -1778,8 +1873,8 @@ prrax_plan_fast_kernel(
             idx = __shfl_sync(0xffffffffu, idx, 0);
         };
 
-        auto edge_in_collision = [&](const float* base, const float* delta) -> bool {
-            if (volatile_load(solved) != 0) return true;
+        auto edge_in_collision = [&](const float* base, const float* delta) -> int {
+            if (volatile_load(solved) != 0) return 3;
             float l2 = 0.f;
             #pragma unroll
             for (int d = 0; d < NQ; ++d) l2 += delta[d] * delta[d];
@@ -1787,17 +1882,24 @@ prrax_plan_fast_kernel(
             for (int w0 = 0; w0 < n_wp; w0 += 32) {
                 const int active = min(32, n_wp - w0);
                 const unsigned mask = (active == 32) ? 0xffffffffu : ((1u << active) - 1u);
-                bool bad = false;
+                int rc = 0;
                 if (tid < active) {
                     float x[NQ];
                     const float t = static_cast<float>(w0 + tid + 1) / static_cast<float>(n_wp);
                     #pragma unroll
                     for (int d = 0; d < NQ; ++d) x[d] = base[d] + t * delta[d];
-                    bad = prrtc_fkcc_warp(x, ctx, mask);
+#ifdef PRRAX_STATS
+                    rc = prrtc_fkcc_warp(x, ctx, mask, &st_cyc_fk, &st_cyc_env, &st_cyc_self);
+#else
+                    rc = prrtc_fkcc_warp(x, ctx, mask);
+#endif
                 }
-                if (__any_sync(0xffffffffu, bad)) return true;
+                if (__any_sync(0xffffffffu, rc != 0)) {
+                    int r0 = __shfl_sync(0xffffffffu, rc, 0);
+                    return r0 ? r0 : 1;
+                }
             }
-            return false;
+            return 0;
         };
 
         auto write_meta = [&](int it_num, int solved_val) {
@@ -1812,6 +1914,9 @@ prrax_plan_fast_kernel(
         };
 
         auto append_node = [&](int t_tree, int parent, const float* cfg) -> int {
+#ifdef PRRAX_STATS
+            unsigned long long t_ap0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
+#endif
             float* cfgs    = (t_tree == 0) ? ta_cfg : tb_cfg;
             int*   parents = (t_tree == 0) ? ta_par : tb_par;
             float* radii   = (t_tree == 0) ? ta_rad : tb_rad;
@@ -1832,18 +1937,30 @@ prrax_plan_fast_kernel(
                 }
             }
             node = __shfl_sync(0xffffffffu, node, 0);
-            if (node < 0) return -1;
+            if (node < 0) {
+#ifdef PRRAX_STATS
+                if (tid == 0) st_cyc_append += ((unsigned long long)clock64() - t_ap0);
+#endif
+                return -1;
+            }
             if (tid < NQ) cfgs[(size_t)tid * n + node] = cfg[tid];
             __threadfence();
             __syncwarp();
             if (tid == 0) {
                 atomicExch(&parents[node], parent);
                 atomicAdd(&completed[t_tree], 1);
+#ifdef PRRAX_STATS
+                ++st_nodes_added;
+                st_cyc_append += ((unsigned long long)clock64() - t_ap0);
+#endif
             }
             return node;
         };
 
         auto connect_from = [&](int t_tree, int from_idx, const float* from_cfg, int it_num) -> bool {
+#ifdef PRRAX_STATS
+            unsigned long long t_nn0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
+#endif
             const int o_tree = 1 - t_tree;
             const float* o_cfgs = (o_tree == 0) ? ta_cfg : tb_cfg;
             const int*   o_par  = (o_tree == 0) ? ta_par : tb_par;
@@ -1861,6 +1978,9 @@ prrax_plan_fast_kernel(
                 if (dsq < best_sq) { best_sq = dsq; best_i = i; }
             }
             warp_argmin(best_sq, best_i);
+#ifdef PRRAX_STATS
+            if (tid == 0) st_cyc_nn += ((unsigned long long)clock64() - t_nn0);
+#endif
             if (best_sq == FLT_MAX) return false;
 
             const float cd = sqrtf(best_sq);
@@ -1875,7 +1995,15 @@ prrax_plan_fast_kernel(
             int ext_parent = from_idx;
             for (int ext = 0; ext < n_ext; ++ext) {
                 if (volatile_load(solved) != 0) return false;
-                if (edge_in_collision(curr_sh, vec_sh)) return false;
+#ifdef PRRAX_STATS
+                if (tid == 0) ++st_conn_hops;
+#endif
+                if (edge_in_collision(curr_sh, vec_sh) != 0) {
+#ifdef PRRAX_STATS
+                    if (tid == 0) ++st_conn_rej;
+#endif
+                    return false;
+                }
                 if (tid < NQ) curr_sh[tid] += vec_sh[tid];
                 __syncwarp();
                 const int eidx = append_node(t_tree, ext_parent, curr_sh);
@@ -1906,6 +2034,9 @@ prrax_plan_fast_kernel(
         while (true) {
             if (volatile_load(solved) != 0) break;
             ++local_iter;
+#ifdef PRRAX_STATS
+            if (tid == 0) ++st_block_iters;
+#endif
 
             bool do_direct = false;
             int iters_cur = local_iter;
@@ -1954,10 +2085,17 @@ prrax_plan_fast_kernel(
             }
 
             // Parallel Halton sampling (lanes 0..NQ-1 generate their dimension simultaneously!)
+#ifdef PRRAX_STATS
+            unsigned long long t_sp0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
+#endif
             if (tid < NQ) {
                 const float val = halton_next_runtime(prime_order[tid], halton_st);
                 sample_sh[tid] = lo_sh[tid] + val * (hi_sh[tid] - lo_sh[tid]);
             }
+#ifdef PRRAX_STATS
+            __syncwarp();
+            if (tid == 0) st_cyc_sample += ((unsigned long long)clock64() - t_sp0);
+#endif
 
             // Tree-side balance
             int t_tree = 0;
@@ -1999,6 +2137,9 @@ prrax_plan_fast_kernel(
             if (comp_t <= 0) continue;
 
             // Warp-parallel nearest-neighbor scan (coalesced SoA)
+#ifdef PRRAX_STATS
+            unsigned long long t_nn1 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
+#endif
             float best_sq = FLT_MAX;
             int   best_i  = 0;
             for (int i = tid; i < comp_t; i += 32) {
@@ -2012,6 +2153,9 @@ prrax_plan_fast_kernel(
                 if (dsq < best_sq) { best_sq = dsq; best_i = i; }
             }
             warp_argmin(best_sq, best_i);
+#ifdef PRRAX_STATS
+            if (tid == 0) st_cyc_nn += ((unsigned long long)clock64() - t_nn1);
+#endif
             if (best_sq == FLT_MAX) continue;
 
             const float nd = sqrtf(best_sq);
@@ -2030,7 +2174,17 @@ prrax_plan_fast_kernel(
             }
             __syncwarp();
 
-            if (edge_in_collision(near_sh, delta_sh)) {
+#ifdef PRRAX_STATS
+            if (tid == 0) ++st_ext_att;
+#endif
+            const int ext_rc = edge_in_collision(near_sh, delta_sh);
+            if (ext_rc != 0) {
+#ifdef PRRAX_STATS
+                if (tid == 0) {
+                    if (ext_rc == 1) ++st_ext_rej_env;
+                    else if (ext_rc == 2) ++st_ext_rej_self;
+                }
+#endif
                 if (tid == 0 && dynamic_domain) {
                     prrtc_radius_shrink_atomic(t_rad, best_i, dd_alpha, dd_radius, dd_min_radius);
                 }
@@ -2044,7 +2198,12 @@ prrax_plan_fast_kernel(
             if (connect_from(t_tree, new_idx, cand_sh, iters_cur)) break;
         }
 
-        if (L.batch == 1) return;
+        if (L.batch == 1) {
+#ifdef PRRAX_STATS
+            flush_stats();
+#endif
+            return;
+        }
 
         int next_p = -1;
         if (tid == 0) {
@@ -2061,7 +2220,12 @@ prrax_plan_fast_kernel(
             next_p = best;
         }
         p = __shfl_sync(0xffffffffu, next_p, 0);
-        if (p < 0) return;
+        if (p < 0) {
+#ifdef PRRAX_STATS
+            flush_stats();
+#endif
+            return;
+        }
     }
 }
 
@@ -2876,12 +3040,17 @@ static ffi::Error PrrtcFastImpl(
 
     const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * num_new_samples, fast_cap));
     const int meta_stride = 16 + max_path * dim;
+#ifdef PRRAX_STATS
+    unsigned long long* d_stats = prrax_stats_prepare(stream);
+#else
+    unsigned long long* d_stats = nullptr;
+#endif
     prrax_ev_begin(stream);
     prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
         L, min_in, max_in, nullptr, path_len, ktime, max_path,
         max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
         dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
-        out_buf->typed_data(), meta_stride);
+        out_buf->typed_data(), meta_stride, d_stats);
     prrax_ev_end(stream);
 
     const cudaError_t e = cudaGetLastError();

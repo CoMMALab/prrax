@@ -208,9 +208,12 @@ def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, e
     header = _build.robot_header(mr, _build.Problem(ee_joints=tuple(ee_joints)), traced)
     gen = prrax_header(ctx, tuple(ee_joints), edge)
     # MAX_ACT >= 6: GRiM's chol_solve scratch also holds the 6x6 LM system of a TSR step.
+    import os
     flags = (f"-DMAX_JOINTS={mr.n_joints}", f"-DMAX_ACT={max(mr.n_act, 6)}",
              f"-DMAX_EE={max(len(ee_joints), 1)}",
              "-DGRIM_SOLVE_N_BUCKETS(X)=X(1)", f"-DPRRAX_SRC={_sources_hash()}")
+    if os.environ.get("PRRAX_STATS", "0") == "1":
+        flags += ("-DPRRAX_STATS=1",)
     if ctx.get("resolution") is not None:  # edge waypoints per unit of configuration distance (default 32)
         flags += (f"-DPRRAX_RESOLUTION={float(ctx['resolution'])}f",)
     key = hashlib.sha1("\x00".join((header, gen, *flags)).encode()).hexdigest()
