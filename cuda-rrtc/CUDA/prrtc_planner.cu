@@ -1659,13 +1659,16 @@ __global__ void prrax_roots_batch_kernel(BatchLayout L, const float* __restrict_
 // Lean 1-warp (32-thread) unconstrained fast-path kernel: tiny smem, warp-shuffle argmin,
 // 1 thread per waypoint warp-voting tip-to-root FKCC, smem obstacle cache, and in-kernel
 // path tracing (eliminates prrax_roots_batch_kernel and prrax_path_batch_kernel).
+// If meta_out != nullptr, writes [size_a, size_b, iters, solved, ktime_ms, path_len] at
+// meta_out + p * meta_stride (for single-buffer D2H in PrrtcFastFfi).
 __global__ void __launch_bounds__(32)
 prrax_plan_fast_kernel(
     BatchLayout L, const float* __restrict__ min_vals, const float* __restrict__ max_vals,
     float* __restrict__ path_out, int* __restrict__ path_len_out, float* __restrict__ ktime_out,
     int max_path, int max_iterations, float step_size, int num_new_samples,
     int balance_mode, float tree_ratio, int dynamic_domain,
-    float dd_alpha, float dd_radius, float dd_min_radius)
+    float dd_alpha, float dd_radius, float dd_min_radius,
+    float* __restrict__ meta_out = nullptr, int meta_stride = 0)
 {
     constexpr int NQ = grim::robot::n_q;
     constexpr int SMEM_MAX_SPH = 16;
@@ -1784,6 +1787,17 @@ prrax_plan_fast_kernel(
             return false;
         };
 
+        auto write_meta = [&](int it_num, int solved_val) {
+            if (!meta_out) return;
+            float* m = meta_out + (size_t)p * meta_stride;
+            m[0] = static_cast<float>(min(volatile_load(&sizes[0]), L.max_nodes));
+            m[1] = static_cast<float>(min(volatile_load(&sizes[1]), L.max_nodes));
+            m[2] = static_cast<float>(it_num);
+            m[3] = static_cast<float>(solved_val);
+            m[4] = ktime_out[p];
+            m[5] = static_cast<float>(path_len_out[p]);
+        };
+
         auto append_node = [&](int t_tree, int parent, const float* cfg) -> int {
             float* cfgs    = (t_tree == 0) ? ta_cfg : tb_cfg;
             int*   parents = (t_tree == 0) ? ta_par : tb_par;
@@ -1796,6 +1810,7 @@ prrax_plan_fast_kernel(
                         *t_end = globaltimer_ns();
                         ktime_out[p] = static_cast<float>(*t_end - *t_start) * 1e-6f;
                         path_len_out[p] = 0;
+                        write_meta(*iter_out, -1);
                     }
                     node = -1;
                 } else {
@@ -1861,9 +1876,11 @@ prrax_plan_fast_kernel(
                 conn_out[o_tree] = best_i;
                 conn_out[2] = t_tree;
                 atomicMax(iter_out, it_num);
+                float* p_dst = meta_out ? (meta_out + (size_t)p * meta_stride + 16) : (path_out + (size_t)p * max_path * NQ);
                 trace_path(solved, conn_out, ta_cfg, tb_cfg, ta_par, tb_par, nullptr, nullptr,
-                           path_out + (size_t)p * max_path * NQ, path_len_out + p,
+                           p_dst, path_len_out + p,
                            t_start, t_end, ktime_out + p, 0, NQ, L.max_nodes, max_path);
+                write_meta(it_num, 1);
             }
             return true;
         };
@@ -1887,6 +1904,7 @@ prrax_plan_fast_kernel(
                         ktime_out[p] = static_cast<float>(*t_end - *t_start) * 1e-6f;
                         path_len_out[p] = 0;
                         atomicMax(iter_out, max_iterations);
+                        write_meta(max_iterations, -1);
                     }
                     break;
                 }
@@ -1900,6 +1918,7 @@ prrax_plan_fast_kernel(
                                 *t_end = globaltimer_ns();
                                 ktime_out[p] = static_cast<float>(*t_end - *t_start) * 1e-6f;
                                 path_len_out[p] = 0;
+                                write_meta(max_iterations, -1);
                             }
                             atomicMax(iter_out, max_iterations);
                         }
@@ -2738,6 +2757,121 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int>("warps_per_problem")
         .Attr<int>("heightmap")   // 1: the packed inputs end with a heightmap block
         .Attr<int>("fast_path")   // 1: unconstrained 1-warp fast path
+);
+
+// Single-output FFI handler for unconstrained non-AO solves with return_trees=False:
+// allocates all tree/state buffers from XLA's ScratchAllocator and returns ONE compact
+// float32 buffer [batch, 16 + max_path * dim] so JAX does 1 tiny D2H copy instead of 7.
+static ffi::Error PrrtcFastImpl(
+    cudaStream_t stream,
+    ffi::ScratchAllocator scratch,
+    ffi::Buffer<ffi::DataType::F32> inputs,
+    ffi::Result<ffi::Buffer<ffi::DataType::F32>> out_buf,
+    int max_iterations,
+    float step_size,
+    int num_new_samples,
+    int balance_mode,
+    float tree_ratio,
+    int dynamic_domain,
+    float dd_alpha,
+    float dd_radius,
+    float dd_min_radius,
+    int max_nodes,
+    int max_path,
+    int batch, int dim, int num_goals, int mw0, int mw1, int mw2, int mw3
+) {
+    PrraxScratchScope scope(scratch);
+    PlannerPool& g_pool = *prrax_pool_cur;
+    const size_t n = max_nodes;
+    const size_t cfg_elems = (size_t)batch * dim * n;
+    const size_t par_elems = (size_t)batch * n;
+
+    cudaError_t e = g_pool.reserve(batch, (size_t)4 * batch * max_nodes, 32);
+    if (e != cudaSuccess) return ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
+
+    float* ta_cfg = static_cast<float*>(prrax_scratch(sizeof(float) * cfg_elems));
+    float* tb_cfg = static_cast<float*>(prrax_scratch(sizeof(float) * cfg_elems));
+    int*   ta_par = static_cast<int*>(prrax_scratch(sizeof(int) * par_elems));
+    int*   tb_par = static_cast<int*>(prrax_scratch(sizeof(int) * par_elems));
+    int*   meta_i = static_cast<int*>(prrax_scratch(sizeof(int) * batch * 10));
+    float* ktime  = static_cast<float*>(prrax_scratch(sizeof(float) * batch));
+    if (prrax_scratch_failed()) return ffi::Error(ffi::ErrorCode::kInternal, "XLA scratch allocation failed");
+
+    const float* in = inputs.typed_data();
+    const float* starts_in = in;                 in += (size_t)batch * dim;
+    const float* goals_in  = in;                 in += (size_t)batch * num_goals * dim;
+    const float* min_in    = in;                 in += dim;
+    const float* max_in    = in;                 in += dim;
+    const float* w_sph     = in;                 in += (size_t)batch * mw0 * 4;
+    const float* w_cap     = in;                 in += (size_t)batch * mw1 * 7;
+    const float* w_box     = in;                 in += (size_t)batch * mw2 * 15;
+    const float* w_hs      = in;                 in += (size_t)batch * mw3 * 6;
+    const float* counts_in = in;                 in += (size_t)batch * 4;
+    const float* best_in   = in;
+
+    BatchLayout L;
+    L.ta_cfg = ta_cfg; L.tb_cfg = tb_cfg;
+    L.wps_a = nullptr; L.wps_b = nullptr; L.radii = g_pool.radii;
+    L.cost = g_pool.radii + (size_t)2 * batch * max_nodes;
+    L.ta_par = ta_par; L.tb_par = tb_par;
+    L.sizes     = meta_i;
+    L.completed = meta_i + batch * 2;
+    L.iters     = meta_i + batch * 4;
+    L.conn      = meta_i + batch * 5;
+    L.solved    = meta_i + batch * 8;
+    int* path_len = meta_i + batch * 9;
+    L.work = g_pool.ints; L.active = g_pool.ints + batch;
+    L.t_start = g_pool.times; L.t_end = g_pool.times + batch;
+    L.starts = starts_in; L.goals = goals_in; L.cons = nullptr; L.best = best_in;
+    L.w_sph = w_sph; L.w_cap = w_cap; L.w_box = w_box; L.w_hs = w_hs;
+    L.counts = counts_in; L.heightmap = nullptr;
+    L.batch = batch; L.dim = dim; L.num_goals = num_goals; L.max_nodes = max_nodes; L.wps_size = 1;
+    L.max_w[0] = mw0; L.max_w[1] = mw1; L.max_w[2] = mw2; L.max_w[3] = mw3;
+
+    const int skip_par_clear = (max_nodes > 16384) ? 1 : 0;
+    if (skip_par_clear) {
+        cudaMemsetAsync(ta_par, 0xff, sizeof(int) * par_elems, stream);
+        cudaMemsetAsync(tb_par, 0xff, sizeof(int) * par_elems, stream);
+    }
+    prrax_init_batch_kernel<<<batch, 256, 0, stream>>>(L, skip_par_clear);
+
+    const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * num_new_samples, g_pool.fast_cap));
+    const int meta_stride = 16 + max_path * dim;
+    prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
+        L, min_in, max_in, nullptr, path_len, ktime, max_path,
+        max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
+        dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
+        out_buf->typed_data(), meta_stride);
+
+    e = cudaGetLastError();
+    return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PrrtcFastFfi, PrrtcFastImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<ffi::ScratchAllocator>()
+        .Arg<ffi::Buffer<ffi::DataType::F32>>()  // packed inputs (no constraints block)
+        .Ret<ffi::Buffer<ffi::DataType::F32>>()  // out_buf [batch, 16 + max_path * dim]
+        .Attr<int>("max_iterations")
+        .Attr<float>("step_size")
+        .Attr<int>("num_new_samples")
+        .Attr<int>("balance_mode")
+        .Attr<float>("tree_ratio")
+        .Attr<int>("dynamic_domain")
+        .Attr<float>("dd_alpha")
+        .Attr<float>("dd_radius")
+        .Attr<float>("dd_min_radius")
+        .Attr<int>("max_nodes")
+        .Attr<int>("max_path")
+        .Attr<int>("batch")
+        .Attr<int>("dim")
+        .Attr<int>("num_goals")
+        .Attr<int>("mw0")
+        .Attr<int>("mw1")
+        .Attr<int>("mw2")
+        .Attr<int>("mw3")
 );
 
 // Frame poses of this build's FK at configurations q [B, dim] -> T [B, n_frames, 7]. Checks a

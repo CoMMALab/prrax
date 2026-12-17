@@ -95,16 +95,24 @@ _targets: dict[str, tuple[str, ...]] = {}
 
 
 def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -> tuple[str, ...]:
-    """The build ``(planner, fk, tsr)`` for a context's robot and sphere model with constraint
-    frames ``ee_joints`` (built on first use); ``edge``: the traced_edge kernel's tier and padded
-    world counts (``_grim_build._traced_spheres``)."""
+    """The build ``(planner, fk, tsr, cc, simplify, fast)`` for a context's robot and sphere
+    model with constraint frames ``ee_joints`` (built on first use)."""
+    fast_key = (ee_joints, edge, collision_context.get("resolution"))
+    cached = collision_context.get("_prrax_targets_cache")
+    if cached is not None and fast_key in cached:
+        return cached[fast_key]
     h = hashlib.sha1(f"{id(collision_context['robot'])}{ee_joints}{edge}{collision_context.get('resolution')}".encode())
     for k in _grim_build.ROBOT_KEYS:
         h.update(np.ascontiguousarray(collision_context[k]).tobytes())
     key = h.hexdigest()
     if key not in _targets:
         _targets[key] = _grim_build.planner_targets(collision_context, ee_joints, edge=edge)
-    return _targets[key]
+    res = _targets[key]
+    if cached is None:
+        collision_context["_prrax_targets_cache"] = {fast_key: res}
+    else:
+        cached[fast_key] = res
+    return res
 
 
 # --- Manifold constraints (CUDA/prrtc_constraint.cuh) ---------------------------------------
@@ -217,6 +225,43 @@ def _tsr_call(name: str, shape: tuple[int, int]):
 
 
 @lru_cache(maxsize=256)
+def _fast_planner_call(name: str, batch: int, dim: int, max_nodes: int, jit: bool, max_path: int, **attrs):
+    out_shape = jax.ShapeDtypeStruct((batch, 16 + max_path * dim), jnp.float32)
+    attrs = {k: (np.float32(v) if isinstance(v, float) else np.int32(v)) for k, v in attrs.items()}
+
+    def call(inputs):
+        return jax.ffi.ffi_call(name, out_shape)(
+            inputs, max_nodes=np.int32(max_nodes), max_path=np.int32(max_path),
+            batch=np.int32(batch), dim=np.int32(dim), **attrs,
+        )
+
+    return jax.jit(call) if jit else call
+
+
+_PAD_ARRAYS = tuple(np.asarray(p, np.float32).reshape(1, -1) for p in _PAD)
+_FLT_MAX_1 = np.array([np.finfo(np.float32).max], np.float32)
+
+
+def _pack_single_world(ctx):
+    """Fast batch=1 world packing without np.tile."""
+    parts = []
+    counts = np.empty(4, np.float32)
+    mws = []
+    for w, (key, width) in enumerate(_WORLD):
+        a = ctx.get(key)
+        if a is None or a.size == 0:
+            parts.append(_PAD_ARRAYS[w].ravel())
+            counts[w] = 0.0
+            mws.append(1)
+        else:
+            arr = np.asarray(a, np.float32).reshape(-1, width)
+            parts.append(arr.ravel())
+            counts[w] = float(arr.shape[0])
+            mws.append(arr.shape[0])
+    return parts, counts, mws
+
+
+@lru_cache(maxsize=256)
 def _planner_call(name: str, batch: int, dim: int, max_nodes: int, jit: bool, wps: int,
                   max_path: int, **attrs):
     shapes = (
@@ -300,7 +345,7 @@ def _solve(
     start_configs, goal_configs, contexts, *, max_iterations, step_size, num_new_samples,
     granularity, max_nodes, balance_mode, tree_ratio, dynamic_domain, dd_alpha, dd_radius,
     dd_min_radius, min_vals, max_vals, jit_trace, collision_checker, collision_margin,
-    constraints, projection, return_trees=False, max_path_points=8192, ao_passes=0,
+    constraints, projection, return_trees=False, max_path_points=512, ao_passes=0,
     cost_bound=None, shortcut_rounds=0, warps_per_problem=1, edge_tier=("thread", 1),
 ) -> list[PRRTCResult]:
     collision_mode = _resolve_collision_mode(collision_checker)
@@ -316,8 +361,73 @@ def _solve(
     if projection.mode not in _PROJ_MODES:
         raise ValueError(f"projection.mode must be one of {sorted(_PROJ_MODES)}")
     ee = tuple(sorted({c.ee_joint for cons in constraints for c in cons}))
-    worlds = _pack_worlds(contexts)
     hm = _heightmap_block(contexts)
+    use_fast_ffi = (
+        not any(constraints)
+        and hm is None
+        and collision_mode in (0, 2, 3)
+        and cost_bound is None
+        and int(ao_passes) == 0
+        and int(shortcut_rounds) == 0
+        and not return_trees
+    )
+
+    if use_fast_ffi:
+        names = {_planner_targets(c, ee, None) for c in contexts}
+        if len(names) != 1:
+            raise ValueError("every problem in a batch must share one robot and sphere model")
+        names = names.pop()
+        start_configs = np.asarray(start_configs, np.float32)
+        goal_configs = np.asarray(goal_configs, np.float32)
+        batch, dim = start_configs.shape
+        n_act = int(contexts[0]["robot"].joints.num_actuated_joints)
+        if dim != n_act or goal_configs.shape[-1] != n_act:
+            raise ValueError(f"configurations must have the robot's {n_act} actuated joints, got {dim}")
+        min_vals = np.asarray(-np.pi * np.ones(dim) if min_vals is None else min_vals, np.float32)
+        max_vals = np.asarray(np.pi * np.ones(dim) if max_vals is None else max_vals, np.float32)
+
+        if batch == 1:
+            wparts, counts, mws = _pack_single_world(contexts[0])
+            inp = np.concatenate((start_configs.ravel(), goal_configs.ravel(), min_vals.ravel(), max_vals.ravel(),
+                                  *wparts, counts, _FLT_MAX_1))
+        else:
+            worlds = _pack_worlds(contexts)
+            mws = [w.shape[1] for w in worlds[:4]]
+            best = np.full(batch, np.finfo(np.float32).max, np.float32)
+            inp = np.concatenate([a.astype(np.float32, copy=False).ravel() for a in (
+                start_configs, goal_configs, min_vals, max_vals, *worlds, best)])
+
+        fcall = _fast_planner_call(
+            names[5], batch, dim, int(max_nodes), bool(jit_trace), int(max_path_points),
+            max_iterations=int(max_iterations), step_size=float(step_size),
+            num_new_samples=int(num_new_samples), balance_mode=int(balance_mode),
+            tree_ratio=float(tree_ratio), dynamic_domain=int(bool(dynamic_domain)),
+            dd_alpha=float(dd_alpha), dd_radius=float(dd_radius), dd_min_radius=float(dd_min_radius),
+            num_goals=int(goal_configs.shape[1]), mw0=mws[0], mw1=mws[1], mw2=mws[2], mw3=mws[3],
+        )
+        out = np.asarray(fcall(inp))
+        results = []
+        overflow = False
+        for i in range(batch):
+            row = out[i]
+            size_a, size_b = int(row[0]), int(row[1])
+            iters_i = int(row[2])
+            solved = bool(int(row[3]) == 1)
+            ktime = float(row[4])
+            plen = int(row[5])
+            if solved and plen < 0:
+                overflow = True
+                break
+            path = row[16:16 + plen * dim].reshape(plen, dim).copy() if (solved and plen > 0) else None
+            cost = float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1))) if path is not None else float("inf")
+            results.append(PRRTCResult(
+                solved=solved, path=path, tree_a_size=size_a, tree_b_size=size_b,
+                iterations=iters_i, cost=cost, kernel_time_ms=ktime,
+            ))
+        if not overflow:
+            return results
+
+    worlds = _pack_worlds(contexts)
     if hm is not None and collision_mode == 4:
         raise ValueError("heightmap worlds are checked by binary / differentiable / binary_coarse(_coop), not traced_edge")
     edge = None
@@ -438,7 +548,7 @@ def prrtc_plan(
     step_size: float = 0.5,
     num_new_samples: int = 128,
     granularity: int = 16,
-    max_nodes: int = 1_000_000,
+    max_nodes: int = 16_384,
     balance_mode: int = 1,
     tree_ratio: float = 0.5,
     dynamic_domain: bool = True,
@@ -448,7 +558,7 @@ def prrtc_plan(
     min_vals: Optional[Float[Array, "dim"]] = None,
     max_vals: Optional[Float[Array, "dim"]] = None,
     collision_context: Optional[dict] = None,
-    jit_trace: bool = False,
+    jit_trace: bool = True,
     collision_checker: str = "binary_coarse",
     collision_margin: float = 0.02,
     constraints: Sequence[TSRConstraint] = (),
