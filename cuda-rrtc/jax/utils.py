@@ -138,7 +138,7 @@ def heightmap_to_exact(hm) -> np.ndarray:
 
 
 def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_spheres=None, world_mask=None,
-                                  resolution=None):
+                                  resolution=None, coarse_srdf_path=None, auto_coarse_srdf=True):
     """Build collision_context dict expected by cuda-rrtc/jax/prrtc.py.
 
     The robot and its sphere model select the planner build (baked into it); the world
@@ -148,6 +148,11 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
     the world; the others only enter self-collision (e.g. static base spheres that touch the mounting surface).
     ``resolution``: edge waypoints per unit of configuration distance (a build option, default 32 = VAMP's
     per radian); prismatic robots in metres need more (e.g. 128: 8 mm, Anytime GTMP's 2D check spacing).
+    ``coarse_srdf_path``: optional path (or XML string) to a COARSE SRDF masking coarse link-pair checks;
+    build-time consistency guarantees masking can never hide an enabled fine sphere pair (any enabled fine
+    pairs under a masked coarse pair are checked directly ungated).
+    ``auto_coarse_srdf``: when True (default), derive provably non-colliding link/sphere pairs within joint
+    limits via conservative kinematic-chain interval/Lipschitz bounds (generic for any URDF).
     """
     sphere_local_full = np.asarray(robot_coll.coll.pose.translation(), dtype=np.float32)
     sphere_radius_full = np.asarray(robot_coll.coll.radius, dtype=np.float32)
@@ -214,17 +219,37 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
 
     group_of_joint = {int(j): k for k, j in enumerate(coarse_sphere_link_idx)}
 
+    # --- Two-level self-collision with COARSE SRDF + build-time consistency rule ---
+    from ._self_collision import generate_coarse_srdf, parse_srdf_disabled_pairs
+
+    coarse_disabled: set[frozenset[str]] = set()
+    provably_sep: dict[tuple[int, int], np.ndarray] = {}
+    coarse_srdf_stats: dict[str, int] | None = None
+    if auto_coarse_srdf:
+        gen = generate_coarse_srdf(robot, robot_coll)
+        coarse_disabled |= gen["disabled_link_pairs"]
+        provably_sep = gen["provably_separated_fine"]
+        coarse_srdf_stats = gen["stats"]
+    if coarse_srdf_path is not None:
+        coarse_disabled |= parse_srdf_disabled_pairs(coarse_srdf_path)
+
     # --- Self-collision pairs (fine), grouped by coarse link-pair with [start,end) ranges. ---
     flat_index = np.full((n_links, n_spheres_per_link), -1, dtype=np.int32)
     flat_index[valid] = new_index_of_old[: int(valid.sum())]  # raw (link, slot) -> NEW sorted fine index (attached spheres come last)
 
     active_i = np.asarray(robot_coll.active_idx_i, dtype=np.int32)
     active_j = np.asarray(robot_coll.active_idx_j, dtype=np.int32)
+    link_names = list(robot.links.names)
     self_pair_blocks = []
+    ungated_blocks = []
     coarse_self_pairs = []
     self_pair_ranges = []
+    self_pair_bs_a = []
+    self_pair_bs_b = []
+    self_pair_has_tight = []
     cursor = 0
     for li, lj in zip(active_i, active_j):
+        li, lj = int(li), int(lj)
         a = flat_index[li]
         b = flat_index[lj]
         a = a[a >= 0]
@@ -235,15 +260,52 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         gj = group_of_joint.get(int(parent_joint_indices[lj]), -1)
         if gi < 0 or gj < 0:
             continue
-        block = np.stack(np.meshgrid(a, b, indexing="ij"), axis=-1).reshape(-1, 2)
+        # Remove only fine sphere pairs mathematically proven unable to collide within joint limits
+        prov = provably_sep.get((li, lj))
+        if prov is not None and prov.shape == (a.size, b.size):
+            keep_mask = ~prov
+            if not keep_mask.any():
+                # Every fine pair is provably separated => safe to mask coarse link pair
+                continue
+            ii, jj = np.nonzero(keep_mask)
+            block = np.stack([a[ii], b[jj]], axis=-1).astype(np.int32)
+        else:
+            block = np.stack(np.meshgrid(a, b, indexing="ij"), axis=-1).reshape(-1, 2).astype(np.int32)
+
+        # Build-time consistency rule: a coarse link pair may be masked ONLY if every fine pair
+        # between those links is disabled; if masked in coarse SRDF while fine pairs remain enabled,
+        # those fine pairs MUST be checked directly (ungated).
+        if frozenset((link_names[li], link_names[lj])) in coarse_disabled:
+            ungated_blocks.append(block)
+            continue
+
         self_pair_blocks.append(block)
         coarse_self_pairs.append((gi, gj))
         self_pair_ranges.append((cursor, cursor + block.shape[0]))
         cursor += block.shape[0]
 
+        # Tight per-pair bounding spheres enclosing only the active fine spheres in this link pair
+        ua = np.unique(block[:, 0])
+        ub = np.unique(block[:, 1])
+        la = sphere_local[ua]; ra = sphere_radius[ua]
+        lb = sphere_local[ub]; rb = sphere_radius[ub]
+        ca = 0.5 * (la.min(axis=0) + la.max(axis=0))
+        rad_a = float(np.max(np.linalg.norm(la - ca, axis=1) + ra)) + 1e-5
+        cb = 0.5 * (lb.min(axis=0) + lb.max(axis=0))
+        rad_b = float(np.max(np.linalg.norm(lb - cb, axis=1) + rb)) + 1e-5
+        tighter = (rad_a < float(coarse_sphere_radius[gi]) - 1e-4) or (rad_b < float(coarse_sphere_radius[gj]) - 1e-4)
+        self_pair_has_tight.append(1 if tighter else 0)
+        self_pair_bs_a.append([float(coarse_sphere_link_idx[gi]), float(ca[0]), float(ca[1]), float(ca[2]), rad_a])
+        self_pair_bs_b.append([float(coarse_sphere_link_idx[gj]), float(cb[0]), float(cb[1]), float(cb[2]), rad_b])
+
     self_pairs = (
         np.concatenate(self_pair_blocks, axis=0).astype(np.int32)
         if self_pair_blocks
+        else np.zeros((0, 2), dtype=np.int32)
+    )
+    ungated_self_pairs = (
+        np.concatenate(ungated_blocks, axis=0).astype(np.int32)
+        if ungated_blocks
         else np.zeros((0, 2), dtype=np.int32)
     )
     coarse_self_pairs = (
@@ -256,6 +318,21 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         if self_pair_ranges
         else np.zeros((0, 2), dtype=np.int32)
     )
+    self_pair_bs_a = (
+        np.asarray(self_pair_bs_a, dtype=np.float32)
+        if self_pair_bs_a
+        else np.zeros((0, 5), dtype=np.float32)
+    )
+    self_pair_bs_b = (
+        np.asarray(self_pair_bs_b, dtype=np.float32)
+        if self_pair_bs_b
+        else np.zeros((0, 5), dtype=np.float32)
+    )
+    self_pair_has_tight = (
+        np.asarray(self_pair_has_tight, dtype=np.int32)
+        if self_pair_has_tight
+        else np.zeros((0,), dtype=np.int32)
+    )
 
     world_geom = world_obstacles_to_exact(world_obstacles)
 
@@ -265,6 +342,7 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         "sphere_local": sphere_local,
         "sphere_radius": sphere_radius,
         "self_pairs": self_pairs,
+        "ungated_self_pairs": ungated_self_pairs,
         # Coarse→fine culling tensors (optional; planner falls back to a flat sweep if absent)
         "coarse_sphere_link_idx": coarse_sphere_link_idx,
         "coarse_sphere_local": coarse_sphere_local,
@@ -272,6 +350,10 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         "fine_link_offsets": fine_link_offsets,
         "coarse_self_pairs": coarse_self_pairs,
         "self_pair_ranges": self_pair_ranges,
+        "self_pair_bs_a": self_pair_bs_a,
+        "self_pair_bs_b": self_pair_bs_b,
+        "self_pair_has_tight": self_pair_has_tight,
+        "coarse_srdf_stats": coarse_srdf_stats,
         "sphere_world": sphere_world,  # 0: self-collision only
         "resolution": resolution,      # None: the build default (32 per unit)
         "coarse_world": coarse_world,

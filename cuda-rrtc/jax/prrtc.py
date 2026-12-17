@@ -104,6 +104,9 @@ def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -
     h = hashlib.sha1(f"{id(collision_context['robot'])}{ee_joints}{edge}{collision_context.get('resolution')}".encode())
     for k in _grim_build.ROBOT_KEYS:
         h.update(np.ascontiguousarray(collision_context[k]).tobytes())
+    for k in _grim_build.OPTIONAL_ROBOT_KEYS:
+        if k in collision_context:
+            h.update(np.ascontiguousarray(collision_context[k]).tobytes())
     key = h.hexdigest()
     if key not in _targets:
         _targets[key] = _grim_build.planner_targets(collision_context, ee_joints, edge=edge)

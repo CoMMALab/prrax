@@ -553,13 +553,23 @@ __device__ __noinline__ int prrtc_fkcc_warp(
 #endif
                 return 3;
             }
-            const int ci = prrax::kCoarseSelfPairs[p * 2 + 0];
-            const int cj = prrax::kCoarseSelfPairs[p * 2 + 1];
-            const float dx = cc[ci][0] - cc[cj][0];
-            const float dy = cc[ci][1] - cc[cj][1];
-            const float dz = cc[ci][2] - cc[cj][2];
-            const float rb = prrax::kCoarseRadius[ci] + prrax::kCoarseRadius[cj];
-            const bool near = (dx * dx + dy * dy + dz * dz <= rb * rb);
+            bool near;
+            if (prrax::kSelfPairHasTight[p]) {
+                float pa[3], pb[3];
+                prrax::fused_point(X, &prrax::kSelfPairBsA[5 * p], pa);
+                prrax::fused_point(X, &prrax::kSelfPairBsB[5 * p], pb);
+                const float dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
+                const float rb = prrax::kSelfPairBsA[5 * p + 4] + prrax::kSelfPairBsB[5 * p + 4];
+                near = (dx * dx + dy * dy + dz * dz <= rb * rb);
+            } else {
+                const int ci = prrax::kCoarseSelfPairs[p * 2 + 0];
+                const int cj = prrax::kCoarseSelfPairs[p * 2 + 1];
+                const float dx = cc[ci][0] - cc[cj][0];
+                const float dy = cc[ci][1] - cc[cj][1];
+                const float dz = cc[ci][2] - cc[cj][2];
+                const float rb = prrax::kCoarseRadius[ci] + prrax::kCoarseRadius[cj];
+                near = (dx * dx + dy * dy + dz * dz <= rb * rb);
+            }
             if (__any_sync(lane_mask, near)) {
                 bool hit = false;
                 if (near) {
@@ -580,6 +590,23 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                     }
                 }
                 if (__any_sync(lane_mask, hit)) {
+#ifdef PRRAX_STATS
+                    if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
+#endif
+                    return 2;
+                }
+            }
+        }
+        if constexpr (prrax::n_ungated_self_pairs > 0) {
+            for (int q = 0; q < prrax::n_ungated_self_pairs; ++q) {
+                const int i = prrax::kUngatedSelfPairs[q * 2 + 0];
+                const int j = prrax::kUngatedSelfPairs[q * 2 + 1];
+                float pi[3], pj[3];
+                prrax::fused_centre(X, i, pi);
+                prrax::fused_centre(X, j, pj);
+                const float ex = pi[0] - pj[0], ey = pi[1] - pj[1], ez = pi[2] - pj[2];
+                const float rs = prrax::kSphereRadius[i] + prrax::kSphereRadius[j];
+                if (__any_sync(lane_mask, ex * ex + ey * ey + ez * ez <= rs * rs)) {
 #ifdef PRRAX_STATS
                     if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
 #endif
@@ -734,6 +761,19 @@ __device__ __noinline__ bool prrtc_config_in_collision_binary_coarse(
         }
     }
 
+    if constexpr (prrax::n_ungated_self_pairs > 0) {
+        for (int q = first; q < prrax::n_ungated_self_pairs; q += stride) {
+            const int i = prrax::kUngatedSelfPairs[q * 2 + 0];
+            const int j = prrax::kUngatedSelfPairs[q * 2 + 1];
+            float pi[3], pj[3];
+            prrax::fused_centre(X, i, pi);
+            prrax::fused_centre(X, j, pj);
+            if (sphere_sphere_dist(pi[0], pi[1], pi[2], prrax::kSphereRadius[i],
+                                   pj[0], pj[1], pj[2], prrax::kSphereRadius[j]) <= 0.0f)
+                return true;
+        }
+    }
+
     return false;
 }
 
@@ -765,6 +805,17 @@ __device__ __noinline__ bool prrtc_fused_in_collision(const float* cfg, const Co
         prrax::fused_centre(X, j, b);
         if (sphere_sphere_dist(a[0], a[1], a[2], prrax::kSphereRadius[i],
                                b[0], b[1], b[2], prrax::kSphereRadius[j]) <= 0.0f) return true;
+    }
+    if constexpr (prrax::n_ungated_self_pairs > 0) {
+        for (int k = first; k < prrax::n_ungated_self_pairs; k += stride) {
+            if (check_aborted(ctx, k)) return true;
+            const int i = prrax::kUngatedSelfPairs[2 * k], j = prrax::kUngatedSelfPairs[2 * k + 1];
+            float a[3], b[3];
+            prrax::fused_centre(X, i, a);
+            prrax::fused_centre(X, j, b);
+            if (sphere_sphere_dist(a[0], a[1], a[2], prrax::kSphereRadius[i],
+                                   b[0], b[1], b[2], prrax::kSphereRadius[j]) <= 0.0f) return true;
+        }
     }
     return false;
 }
@@ -1909,7 +1960,7 @@ prrax_plan_fast_kernel(
         ctx.n_world_boxes      = nb;
         ctx.n_world_halfspaces = nh;
         ctx.heightmap = nullptr;
-        ctx.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0)) ? 1 : 0;
+        ctx.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0 || prrax::n_ungated_self_pairs > 0)) ? 1 : 0;
         ctx.collision_mode = 2;
         ctx.collision_margin = 0.0f;
         ctx.solved = solved;
