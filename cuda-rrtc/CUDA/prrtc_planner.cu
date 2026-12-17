@@ -436,6 +436,12 @@ __device__ __forceinline__ bool prrtc_sphere_vs_world_sq(
     return false;
 }
 
+__device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mask) {
+    int s = 0;
+    if ((threadIdx.x & 31) == 0) s = volatile_load(solved);
+    return __shfl_sync(lane_mask, s, 0) != 0;
+}
+
 // Warp-cooperative tip-to-root coarse->fine binary collision check (1 thread per waypoint).
 // All lanes in `lane_mask` enter together; returns 0 (free), 1 (env hit), 2 (self hit), 3 (aborted).
 __device__ __noinline__ int prrtc_fkcc_warp(
@@ -457,10 +463,17 @@ __device__ __noinline__ int prrtc_fkcc_warp(
     unsigned long long t1 = is_l0 ? (unsigned long long)clock64() : 0ull;
     if (is_l0) *c_fk += (t1 - t0);
 #endif
+    if (ctx.solved && warp_solved(ctx.solved, lane_mask)) return 3;
 
     if constexpr (prrax::coarse_enabled) {
         float cc[prrax::n_coarse][3];
         for (int k = prrax::n_coarse - 1; k >= 0; --k) {
+            if (((k & 1) == 0) && k < prrax::n_coarse - 1 && ctx.solved && warp_solved(ctx.solved, lane_mask)) {
+#ifdef PRRAX_STATS
+                if (is_l0) *c_env += ((unsigned long long)clock64() - t1);
+#endif
+                return 3;
+            }
             prrax::fused_coarse_centre(X, k, cc[k]);
             bool near = false;
             if (prrax::kCoarseWorld[k]) {
@@ -494,6 +507,12 @@ __device__ __noinline__ int prrtc_fkcc_warp(
         if (is_l0) *c_env += (t2 - t1);
 #endif
         for (int p = prrax::n_coarse_self_pairs - 1; p >= 0; --p) {
+            if (((p & 3) == 0) && ctx.solved && warp_solved(ctx.solved, lane_mask)) {
+#ifdef PRRAX_STATS
+                if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
+#endif
+                return 3;
+            }
             const int ci = prrax::kCoarseSelfPairs[p * 2 + 0];
             const int cj = prrax::kCoarseSelfPairs[p * 2 + 1];
             const float dx = cc[ci][0] - cc[cj][0];
@@ -1564,7 +1583,7 @@ __device__ void plan_problem(
             // stall at its root and appear as one-tree-only growth.
             should_skip_sh  = local_min_sq == FLT_MAX || (dynamic_domain && __ldcg(&t_radii[nearest_idx_sh]) < nd);
             if (!should_skip_sh) {
-                const float sc = (nd > 1e-8f) ? fminf(1.0f, step_size / nd) : 1.0f;
+                const float sc = (nd > 1e-8f) ? fminf(1.0f, (step_size * (1.0f - 1e-5f)) / nd) : 1.0f;
                 for (int d = 0; d < dim; ++d) {
                     const float base    = __ldcg(&t_cfgs[d * max_nodes + nearest_idx_sh]);
                     cfg_candidate_sh[d] = base + (sample_sh[d] - base) * sc;
@@ -1874,12 +1893,13 @@ prrax_plan_fast_kernel(
         };
 
         auto edge_in_collision = [&](const float* base, const float* delta) -> int {
-            if (volatile_load(solved) != 0) return 3;
+            if (warp_solved(solved, 0xffffffffu)) return 3;
             float l2 = 0.f;
             #pragma unroll
             for (int d = 0; d < NQ; ++d) l2 += delta[d] * delta[d];
             const int n_wp = max(1, static_cast<int>(ceilf(sqrtf(l2) * PRRAX_RESOLUTION)));
             for (int w0 = 0; w0 < n_wp; w0 += 32) {
+                if (w0 > 0 && warp_solved(solved, 0xffffffffu)) return 3;
                 const int active = min(32, n_wp - w0);
                 const unsigned mask = (active == 32) ? 0xffffffffu : ((1u << active) - 1u);
                 int rc = 0;
@@ -1984,7 +2004,8 @@ prrax_plan_fast_kernel(
             if (best_sq == FLT_MAX) return false;
 
             const float cd = sqrtf(best_sq);
-            const int n_ext = (step_size > 1e-8f && cd > 1e-8f) ? static_cast<int>(ceilf(cd / step_size)) : 0;
+            const float eff_step = step_size * (1.0f - 1e-5f);
+            const int n_ext = (eff_step > 1e-8f && cd > 1e-8f) ? static_cast<int>(ceilf(cd / eff_step)) : 0;
             if (tid < NQ) {
                 curr_sh[tid] = from_cfg[tid];
                 const float tgt = __ldcg(&o_cfgs[(size_t)tid * n + best_i]);
@@ -1994,7 +2015,7 @@ prrax_plan_fast_kernel(
 
             int ext_parent = from_idx;
             for (int ext = 0; ext < n_ext; ++ext) {
-                if (volatile_load(solved) != 0) return false;
+                if (warp_solved(solved, 0xffffffffu)) return false;
 #ifdef PRRAX_STATS
                 if (tid == 0) ++st_conn_hops;
 #endif
@@ -2032,7 +2053,7 @@ prrax_plan_fast_kernel(
         bool did_direct = false;
 
         while (true) {
-            if (volatile_load(solved) != 0) break;
+            if (warp_solved(solved, 0xffffffffu)) break;
             ++local_iter;
 #ifdef PRRAX_STATS
             if (tid == 0) ++st_block_iters;
@@ -2165,7 +2186,7 @@ prrax_plan_fast_kernel(
                 if (__shfl_sync(0xffffffffu, skip, 0)) continue;
             }
 
-            const float sc = (nd > 1e-8f) ? fminf(1.0f, step_size / nd) : 1.0f;
+            const float sc = (nd > 1e-8f) ? fminf(1.0f, (step_size * (1.0f - 1e-5f)) / nd) : 1.0f;
             if (tid < NQ) {
                 const float base = __ldcg(&t_cfgs[(size_t)tid * n + best_i]);
                 near_sh[tid]  = base;
