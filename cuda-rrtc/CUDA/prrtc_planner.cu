@@ -667,6 +667,42 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                                 float X_bl[12];
                                 prrax::box_local_frame(T_link, box, X_bl);
                                 const float hx = box[12], hy = box[13], hz = box[14];
+                                if constexpr (prrax::n_sub_groups > 0) {
+                                    const int sg0 = prrax::kSubGroupRanges[2 * k];
+                                    const int sg1 = prrax::kSubGroupRanges[2 * k + 1];
+                                    if (sg1 > sg0) {
+                                        for (int g = sg1 - 1; g >= sg0; --g) {
+                                            const float* gbs = &prrax::kSubGroupBs[5 * g];
+                                            const float gpx = X_bl[0] + X_bl[3] * gbs[1] + X_bl[6] * gbs[2] + X_bl[9] * gbs[3];
+                                            const float gpy = X_bl[1] + X_bl[4] * gbs[1] + X_bl[7] * gbs[2] + X_bl[10] * gbs[3];
+                                            const float gpz = X_bl[2] + X_bl[5] * gbs[1] + X_bl[8] * gbs[2] + X_bl[11] * gbs[3];
+                                            const float gq1 = fmaxf(fabsf(gpx) - hx, 0.0f);
+                                            const float gq2 = fmaxf(fabsf(gpy) - hy, 0.0f);
+                                            const float gq3 = fmaxf(fabsf(gpz) - hz, 0.0f);
+                                            if (gq1 * gq1 + gq2 * gq2 + gq3 * gq3 > gbs[4] * gbs[4]) continue;
+                                            const int gs = prrax::kSubGroupFineRanges[2 * g];
+                                            const int ge = prrax::kSubGroupFineRanges[2 * g + 1];
+                                            for (int rs = ge - 1; rs >= gs; --rs) {
+                                                if (!prrax::kSphereWorld[rs]) continue;
+                                                const float* fs = &prrax::kFusedSphere[5 * rs];
+                                                const float lx = fs[1], ly = fs[2], lz = fs[3], rr = fs[4];
+                                                const float px = X_bl[0] + X_bl[3] * lx + X_bl[6] * ly + X_bl[9] * lz;
+                                                const float py = X_bl[1] + X_bl[4] * lx + X_bl[7] * ly + X_bl[10] * lz;
+                                                const float pz = X_bl[2] + X_bl[5] * lx + X_bl[8] * ly + X_bl[11] * lz;
+                                                const float mq1 = fmaxf(fabsf(px) - hx, 0.0f);
+                                                const float mq2 = fmaxf(fabsf(py) - hy, 0.0f);
+                                                const float mq3 = fmaxf(fabsf(pz) - hz, 0.0f);
+                                                if (mq1 * mq1 + mq2 * mq2 + mq3 * mq3 <= rr * rr) {
+                                                    hit = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (hit) break;
+                                        }
+                                        if (hit) break;
+                                        continue;
+                                    }
+                                }
                                 for (int rs = e - 1; rs >= s; --rs) {
                                     if (!prrax::kSphereWorld[rs]) continue;
                                     const float* fs = &prrax::kFusedSphere[5 * rs];

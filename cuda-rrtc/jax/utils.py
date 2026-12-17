@@ -166,7 +166,8 @@ def heightmap_to_exact(hm) -> np.ndarray:
 
 
 def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_spheres=None, world_mask=None,
-                                  resolution=None, coarse_srdf_path=None, auto_coarse_srdf=True):
+                                  resolution=None, coarse_srdf_path=None, auto_coarse_srdf=True,
+                                  sub_group_max_spheres: int = 0):
     """Build collision_context dict expected by cuda-rrtc/jax/prrtc.py.
 
     The robot and its sphere model select the planner build (baked into it); the world
@@ -244,6 +245,54 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         c = 0.5 * (locs.min(axis=0) + locs.max(axis=0))
         coarse_sphere_local[k] = c
         coarse_sphere_radius[k] = float(np.max(np.linalg.norm(locs - c, axis=1) + rads))
+
+    # Optional intra-link intermediate bounding-sphere groups (off by default: sub_group_max_spheres=0).
+    # For any link group with > sub_group_max_spheres fine spheres, clusters its fine spheres along
+    # the longest AABB axis into contiguous sub-groups of size <= sub_group_max_spheres, each enclosed
+    # by a conservative bounding sphere (radius = max member far edge + 1e-5f).
+    sub_group_ranges = np.zeros((group_starts.shape[0], 2), dtype=np.int32)
+    sub_group_fine_ranges: list[tuple[int, int]] = []
+    sub_group_bs: list[list[float]] = []
+    if sub_group_max_spheres > 0 and group_starts.shape[0] > 0:
+        for k, (s, e) in enumerate(zip(group_starts, group_ends)):
+            cnt = int(e - s)
+            if cnt > sub_group_max_spheres:
+                locs = sphere_local[s:e]
+                # Sort along principal axis (longest AABB extent) for tight spatial clusters
+                axis = int(np.argmax(locs.max(axis=0) - locs.min(axis=0)))
+                perm_k = np.argsort(locs[:, axis], kind="stable")
+                # Apply permutation in-place to fine arrays and remap new_index_of_old
+                old_slice = order[s:e].copy()
+                order[s:e] = old_slice[perm_k]
+                sphere_link_idx[s:e] = sphere_link_idx[s:e][perm_k]
+                sphere_local[s:e] = sphere_local[s:e][perm_k]
+                sphere_radius[s:e] = sphere_radius[s:e][perm_k]
+                sphere_world[s:e] = sphere_world[s:e][perm_k]
+                new_index_of_old[order[s:e]] = np.arange(s, e, dtype=np.int32)
+
+                n_sg = (cnt + sub_group_max_spheres - 1) // sub_group_max_spheres
+                sg_start = len(sub_group_fine_ranges)
+                for g in range(n_sg):
+                    gs = int(s + (g * cnt) // n_sg)
+                    ge = int(s + ((g + 1) * cnt) // n_sg)
+                    glocs = sphere_local[gs:ge]
+                    grads = sphere_radius[gs:ge]
+                    gc = 0.5 * (glocs.min(axis=0) + glocs.max(axis=0))
+                    gr = float(np.max(np.linalg.norm(glocs - gc, axis=1) + grads)) + 1e-5
+                    sub_group_fine_ranges.append((gs, ge))
+                    sub_group_bs.append([float(coarse_sphere_link_idx[k]), float(gc[0]), float(gc[1]), float(gc[2]), gr])
+                sub_group_ranges[k] = (sg_start, len(sub_group_fine_ranges))
+
+    sub_group_fine_ranges_arr = (
+        np.asarray(sub_group_fine_ranges, dtype=np.int32)
+        if sub_group_fine_ranges
+        else np.zeros((0, 2), dtype=np.int32)
+    )
+    sub_group_bs_arr = (
+        np.asarray(sub_group_bs, dtype=np.float32)
+        if sub_group_bs
+        else np.zeros((0, 5), dtype=np.float32)
+    )
 
     group_of_joint = {int(j): k for k, j in enumerate(coarse_sphere_link_idx)}
 
@@ -381,6 +430,9 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         "self_pair_bs_a": self_pair_bs_a,
         "self_pair_bs_b": self_pair_bs_b,
         "self_pair_has_tight": self_pair_has_tight,
+        "sub_group_ranges": sub_group_ranges,
+        "sub_group_fine_ranges": sub_group_fine_ranges_arr,
+        "sub_group_bs": sub_group_bs_arr,
         "coarse_srdf_stats": coarse_srdf_stats,
         "sphere_world": sphere_world,  # 0: self-collision only
         "resolution": resolution,      # None: the build default (32 per unit)

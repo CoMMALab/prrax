@@ -34,7 +34,8 @@ _CONSTANT_BYTES = 48 * 1024
 ROBOT_KEYS = ("sphere_link_idx", "sphere_local", "sphere_radius", "self_pairs",
               "coarse_sphere_link_idx", "coarse_sphere_local", "coarse_sphere_radius",
               "fine_link_offsets", "coarse_self_pairs", "self_pair_ranges", "sphere_world", "coarse_world")
-OPTIONAL_ROBOT_KEYS = ("ungated_self_pairs", "self_pair_bs_a", "self_pair_bs_b", "self_pair_has_tight")
+OPTIONAL_ROBOT_KEYS = ("ungated_self_pairs", "self_pair_bs_a", "self_pair_bs_b", "self_pair_has_tight",
+                       "sub_group_ranges", "sub_group_fine_ranges", "sub_group_bs")
 
 _cache: dict[str, tuple[str, ...]] = {}
 
@@ -55,6 +56,9 @@ def prrax_header(ctx, ee_joints: tuple[int, ...] = (), edge=None) -> str:
     t["self_pair_bs_a"] = np.asarray(ctx.get("self_pair_bs_a", np.zeros((0, 5), np.float32)), np.float32)
     t["self_pair_bs_b"] = np.asarray(ctx.get("self_pair_bs_b", np.zeros((0, 5), np.float32)), np.float32)
     n_coarse = len(t["coarse_sphere_link_idx"])
+    t["sub_group_ranges"] = np.asarray(ctx.get("sub_group_ranges", np.zeros((n_coarse, 2), np.int32)), np.int32)
+    t["sub_group_fine_ranges"] = np.asarray(ctx.get("sub_group_fine_ranges", np.zeros((0, 2), np.int32)), np.int32)
+    t["sub_group_bs"] = np.asarray(ctx.get("sub_group_bs", np.zeros((0, 5), np.float32)), np.float32)
     nbytes = sum(a.size * 4 for a in t.values())
     space = "__device__ __constant__" if nbytes <= _CONSTANT_BYTES else "__device__ const"
     return ("#pragma once\nnamespace prrax {\n"
@@ -63,6 +67,7 @@ def prrax_header(ctx, ee_joints: tuple[int, ...] = (), edge=None) -> str:
             f"constexpr int n_ungated_self_pairs = {len(t['ungated_self_pairs'])};\n"
             f"constexpr int n_coarse = {n_coarse};\n"
             f"constexpr int n_coarse_self_pairs = {len(t['coarse_self_pairs'])};\n"
+            f"constexpr int n_sub_groups = {len(t['sub_group_fine_ranges'])};\n"
             f"constexpr bool coarse_enabled = {'true' if 0 < n_coarse <= 64 else 'false'};\n"
             + _table(space, "int", "kSphereJoint", t["sphere_link_idx"])
             + _table(space, "float", "kSphereLocal", t["sphere_local"])
@@ -76,6 +81,8 @@ def prrax_header(ctx, ee_joints: tuple[int, ...] = (), edge=None) -> str:
             + _table(space, "int", "kCoarseSelfPairs", t["coarse_self_pairs"])
             + _table(space, "int", "kSelfPairRanges", t["self_pair_ranges"])
             + _table(space, "int", "kSelfPairHasTight", t["self_pair_has_tight"])
+            + _table(space, "int", "kSubGroupRanges", t["sub_group_ranges"])
+            + _table(space, "int", "kSubGroupFineRanges", t["sub_group_fine_ranges"])
             + _table(space, "int", "kSphereWorld", t["sphere_world"])
             + _table(space, "int", "kCoarseWorld", t["coarse_world"])
             + "}  // namespace prrax\n" + _traced_spheres(ctx, t, space, tuple(ee_joints), edge))
@@ -209,7 +216,8 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
             + _table(space, "float", "kFusedSphere", table(link, local, t["sphere_radius"]))
             + _table(space, "float", "kFusedCoarse", table(clink, clocal, t["coarse_sphere_radius"]))
             + _table(space, "float", "kSelfPairBsA", pair_bs_table(t["self_pair_bs_a"]))
-            + _table(space, "float", "kSelfPairBsB", pair_bs_table(t["self_pair_bs_b"])) +
+            + _table(space, "float", "kSelfPairBsB", pair_bs_table(t["self_pair_bs_b"]))
+            + _table(space, "float", "kSubGroupBs", pair_bs_table(t["sub_group_bs"])) +
             "__device__ __forceinline__ void fused_frames(const float* cfg, float* X) {\n"
             + gather +
             "    for (int i = 0; i < 12; ++i) X[12 * n_fused_frames + i] = (i == 3 || i == 7 || i == 11) ? 1.f : 0.f;\n"
