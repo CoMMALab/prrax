@@ -341,6 +341,8 @@ def _solve(
     max_vals = np.asarray(np.pi * np.ones(dim) if max_vals is None else max_vals, np.float32)
     packed = np.stack([_pack_constraints(list(c), ee, projection) for c in constraints])
     wps = int(max_nodes) * (int(granularity) - 1) * dim if any(constraints) else 1
+    fast_path = int(not any(constraints) and hm is None and collision_mode in (0, 2, 3)
+                    and cost_bound is None and int(ao_passes) == 0)
     call = _planner_call(
         names[0], batch, dim, int(max_nodes), bool(jit_trace), wps, int(max_path_points),
         max_iterations=int(max_iterations), step_size=float(step_size),
@@ -352,6 +354,7 @@ def _solve(
         warps_per_problem=int(warps_per_problem),
         num_goals=int(goal_configs.shape[1]), mw0=worlds[0].shape[1], mw1=worlds[1].shape[1],
         mw2=worlds[2].shape[1], mw3=worlds[3].shape[1], heightmap=int(hm is not None),
+        fast_path=fast_path,
     )
     # AO-x (MR. POP / pAORRTC): pass 0 finds any path; each further pass replans from scratch
     # for a path cheaper than the best so far (informed sampling, cost-bounded trees). A
