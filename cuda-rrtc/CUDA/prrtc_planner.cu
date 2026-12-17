@@ -105,6 +105,19 @@ __device__ __forceinline__ void prrtc_radius_grow_atomic(
     }
 }
 
+
+// ---- CUDA-event kernel timer (cross-implementation benchmark): times only prrax_plan_fast_kernel ----
+static cudaEvent_t g_prrax_ev0 = nullptr, g_prrax_ev1 = nullptr;
+static inline void prrax_ev_begin(cudaStream_t st) {
+    if (!g_prrax_ev0) { cudaEventCreate(&g_prrax_ev0); cudaEventCreate(&g_prrax_ev1); }
+    cudaEventRecord(g_prrax_ev0, st);
+}
+static inline void prrax_ev_end(cudaStream_t st) { cudaEventRecord(g_prrax_ev1, st); }
+extern "C" __attribute__((visibility("default"))) float prrax_last_kernel_event_ms() {
+    if (!g_prrax_ev1) return -1.f;
+    cudaEventSynchronize(g_prrax_ev1);
+    float ms = -1.f; cudaEventElapsedTime(&ms, g_prrax_ev0, g_prrax_ev1); return ms;
+}
 __device__ __forceinline__ unsigned long long globaltimer_ns() {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -2593,10 +2606,12 @@ static cudaError_t prrax_plan_raw(cudaStream_t stream, const float* inputs, cons
     if (S.fast_path && !S.heightmap && (collision_mode == 0 || collision_mode == 2 || collision_mode == 3)
         && dim == grim::robot::n_q) {
         const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * S.num_new_samples, g_pool.fast_cap));
+        prrax_ev_begin(stream);
         prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
             L, min_in, max_in, B.path, B.path_len, B.ktime, max_path,
             S.max_iterations, step_size, S.num_new_samples, S.balance_mode, S.tree_ratio,
             S.dynamic_domain, S.dd_alpha, S.dd_radius, S.dd_min_radius);
+        prrax_ev_end(stream);
     } else {
         prrax_roots_batch_kernel<<<batch, 32, 0, stream>>>(L, min_in, max_in);
         // A problem gets num_new_samples blocks while the batch is large; the grid never exceeds
@@ -2861,11 +2876,13 @@ static ffi::Error PrrtcFastImpl(
 
     const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * num_new_samples, fast_cap));
     const int meta_stride = 16 + max_path * dim;
+    prrax_ev_begin(stream);
     prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
         L, min_in, max_in, nullptr, path_len, ktime, max_path,
         max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
         dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
         out_buf->typed_data(), meta_stride);
+    prrax_ev_end(stream);
 
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
