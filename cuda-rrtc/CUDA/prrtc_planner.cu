@@ -201,6 +201,46 @@ __device__ __forceinline__ float halton_next(int& state) {
     return result;
 }
 
+__device__ __constant__ int kPrimes32[32] = {
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53,
+    59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131
+};
+__device__ __constant__ float kInvPrimes32[32] = {
+    1.f/2.f, 1.f/3.f, 1.f/5.f, 1.f/7.f, 1.f/11.f, 1.f/13.f, 1.f/17.f, 1.f/19.f,
+    1.f/23.f, 1.f/29.f, 1.f/31.f, 1.f/37.f, 1.f/41.f, 1.f/43.f, 1.f/47.f, 1.f/53.f,
+    1.f/59.f, 1.f/61.f, 1.f/67.f, 1.f/71.f, 1.f/73.f, 1.f/79.f, 1.f/83.f, 1.f/89.f,
+    1.f/97.f, 1.f/101.f, 1.f/103.f, 1.f/107.f, 1.f/109.f, 1.f/113.f, 1.f/127.f, 1.f/131.f
+};
+
+__device__ __forceinline__ float halton_fast(int dim_idx, int& state) {
+    const int n0 = state++;
+    if (dim_idx == 0) {
+        return static_cast<float>(__brev(static_cast<unsigned int>(n0))) * 2.3283064365386963e-10f;
+    }
+    const int base = kPrimes32[dim_idx & 31];
+    const float inv_b = kInvPrimes32[dim_idx & 31];
+    float fraction = 1.0f;
+    float result = 0.0f;
+    int n = n0;
+    while (n > 0) {
+        fraction *= inv_b;
+        const int q = n / base;
+        result += fraction * static_cast<float>(n - q * base);
+        n = q;
+    }
+    return result;
+}
+
+__device__ __forceinline__ float cp_shift_hash(unsigned int bid, unsigned int dim, unsigned int seed) {
+    unsigned int h = bid * 0x9e3779b9u ^ dim * 0x85ebca6bu ^ seed * 0xc2b2ae35u;
+    h ^= h >> 16; h *= 0x85ebca6bu;
+    h ^= h >> 13; h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
+}
+
+static unsigned int g_prrax_call_counter = 0;
+
 __device__ __forceinline__ float halton_next_runtime(int base, int& state) {
     float fraction = 1.0f;
     float result = 0.0f;
@@ -1765,7 +1805,8 @@ prrax_plan_fast_kernel(
     int balance_mode, float tree_ratio, int dynamic_domain,
     float dd_alpha, float dd_radius, float dd_min_radius,
     float* __restrict__ meta_out = nullptr, int meta_stride = 0,
-    unsigned long long* __restrict__ stats_out = nullptr)
+    unsigned long long* __restrict__ stats_out = nullptr,
+    unsigned int call_seed = 0u)
 {
     constexpr int NQ = grim::robot::n_q;
     constexpr int SMEM_MAX_SPH = 16;
@@ -1812,20 +1853,12 @@ prrax_plan_fast_kernel(
     __shared__ float smem_hs[SMEM_MAX_HS * 6];
     __shared__ float lo_sh[NQ], hi_sh[NQ];
     __shared__ float sample_sh[NQ], near_sh[NQ], cand_sh[NQ], delta_sh[NQ], curr_sh[NQ], vec_sh[NQ];
-    __shared__ int prime_order[16];
 
-    if (tid < NQ) { lo_sh[tid] = min_vals[tid]; hi_sh[tid] = max_vals[tid]; }
-    if (tid == 0) {
-        int primes[16] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59};
-        if (bid != 0) {
-            unsigned int rng = bid * 1664525u + 1013904223u;
-            for (int i = 15; i > 0; --i) {
-                rng = rng * 1664525u + 1013904223u;
-                const int j = static_cast<int>(rng % static_cast<unsigned int>(i + 1));
-                const int tmp = primes[i]; primes[i] = primes[j]; primes[j] = tmp;
-            }
-        }
-        for (int d = 0; d < 16; ++d) prime_order[d] = primes[d];
+    float cp_shift = 0.0f;
+    if (tid < NQ) {
+        lo_sh[tid] = min_vals[tid];
+        hi_sh[tid] = max_vals[tid];
+        cp_shift = cp_shift_hash(static_cast<unsigned int>(bid), static_cast<unsigned int>(tid), call_seed);
     }
     __syncwarp();
 
@@ -2105,12 +2138,13 @@ prrax_plan_fast_kernel(
                 continue;
             }
 
-            // Parallel Halton sampling (lanes 0..NQ-1 generate their dimension simultaneously!)
+            // Parallel Cranley-Patterson shifted Halton sampling (lanes 0..NQ-1 simultaneously)
 #ifdef PRRAX_STATS
             unsigned long long t_sp0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
 #endif
             if (tid < NQ) {
-                const float val = halton_next_runtime(prime_order[tid], halton_st);
+                float val = halton_fast(tid, halton_st) + cp_shift;
+                if (val >= 1.0f) val -= 1.0f;
                 sample_sh[tid] = lo_sh[tid] + val * (hi_sh[tid] - lo_sh[tid]);
             }
 #ifdef PRRAX_STATS
@@ -3066,12 +3100,13 @@ static ffi::Error PrrtcFastImpl(
 #else
     unsigned long long* d_stats = nullptr;
 #endif
+    const unsigned int call_seed = ++g_prrax_call_counter;
     prrax_ev_begin(stream);
     prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
         L, min_in, max_in, nullptr, path_len, ktime, max_path,
         max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
         dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
-        out_buf->typed_data(), meta_stride, d_stats);
+        out_buf->typed_data(), meta_stride, d_stats, call_seed);
     prrax_ev_end(stream);
 
     const cudaError_t e = cudaGetLastError();
