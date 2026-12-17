@@ -160,7 +160,7 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
                + "".join(f"    g_cfg[{mr.actuated_names.index(n)}] = g[{i}];\n" for i, n in enumerate(model.joint_names))
                + "    return e2;\n}\n")
     if frames:
-        gather = load_q + "    mantis::robots::prrax_spheres::prrax_sphere_frames_thread<float>(q, X);\n"
+        gather = load_q + "    mantis::robots::prrax_spheres::prrax_sphere_frames_thread<float>(q, X, stride);\n"
     if edge is not None:
         tier, P, warps, mw = edge
         fn = f"mantis::robots::prrax_spheres::prrax_edge_margin_{tier}"
@@ -218,16 +218,16 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
             + _table(space, "float", "kSelfPairBsA", pair_bs_table(t["self_pair_bs_a"]))
             + _table(space, "float", "kSelfPairBsB", pair_bs_table(t["self_pair_bs_b"]))
             + _table(space, "float", "kSubGroupBs", pair_bs_table(t["sub_group_bs"])) +
-            "__device__ __forceinline__ void fused_frames(const float* cfg, float* X) {\n"
+            "__device__ __forceinline__ void fused_frames(const float* cfg, float* X, int stride = 1) {\n"
             + gather +
-            "    for (int i = 0; i < 12; ++i) X[12 * n_fused_frames + i] = (i == 3 || i == 7 || i == 11) ? 1.f : 0.f;\n"
+            "    for (int i = 0; i < 12; ++i) X[(12 * n_fused_frames + i) * stride] = (i == 3 || i == 7 || i == 11) ? 1.f : 0.f;\n"
             "}\n"
-            "__device__ __forceinline__ void fused_point(const float* X, const float* e, float* p) {\n"
-            "    const float* T = X + 12 * (int)e[0];\n"
-            "    for (int i = 0; i < 3; ++i) p[i] = T[i] + T[3 + i] * e[1] + T[6 + i] * e[2] + T[9 + i] * e[3];\n"
+            "__device__ __forceinline__ void fused_point(const float* X, const float* e, float* p, int stride = 1) {\n"
+            "    const float* T = X + 12 * (int)e[0] * stride;\n"
+            "    for (int i = 0; i < 3; ++i) p[i] = T[i * stride] + T[(3 + i) * stride] * e[1] + T[(6 + i) * stride] * e[2] + T[(9 + i) * stride] * e[3];\n"
             "}\n"
-            "__device__ __forceinline__ void fused_centre(const float* X, int s, float* p) { fused_point(X, &kFusedSphere[5 * s], p); }\n"
-            "__device__ __forceinline__ void fused_coarse_centre(const float* X, int k, float* p) { fused_point(X, &kFusedCoarse[5 * k], p); }\n"
+            "__device__ __forceinline__ void fused_centre(const float* X, int s, float* p, int stride = 1) { fused_point(X, &kFusedSphere[5 * s], p, stride); }\n"
+            "__device__ __forceinline__ void fused_coarse_centre(const float* X, int k, float* p, int stride = 1) { fused_point(X, &kFusedCoarse[5 * k], p, stride); }\n"
             + box_local_fn
             + tsr + "}  // namespace prrax\n")
 

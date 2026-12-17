@@ -612,9 +612,10 @@ __device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mas
 __device__ __noinline__ int prrtc_fkcc_warp(
     const float* __restrict__ cfg,
     const FastWorld& fw,
-    unsigned lane_mask
+    unsigned lane_mask,
+    float* __restrict__ X_smem_lane = nullptr
 #ifdef PRRAX_STATS
-    , unsigned long long* c_fk, unsigned long long* c_env, unsigned long long* c_self
+    , unsigned long long* c_fk = nullptr, unsigned long long* c_env = nullptr, unsigned long long* c_self = nullptr
 #endif
 ) {
     if (!fw.enabled) return 0;
@@ -622,33 +623,35 @@ __device__ __noinline__ int prrtc_fkcc_warp(
     const int is_l0 = ((threadIdx.x & 31) == 0);
     unsigned long long t0 = is_l0 ? (unsigned long long)clock64() : 0ull;
 #endif
-    float X[12 * (prrax::n_fused_frames + 1)];
-    prrax::fused_frames(cfg, X);
+    constexpr bool USE_SMEM_X = (prrax::n_fused_frames <= 16);
+    float X_loc[USE_SMEM_X ? 1 : (12 * (prrax::n_fused_frames + 1))];
+    float* X = USE_SMEM_X ? X_smem_lane : X_loc;
+    constexpr int X_STRIDE = USE_SMEM_X ? 32 : 1;
+    prrax::fused_frames(cfg, X, X_STRIDE);
 #ifdef PRRAX_STATS
     unsigned long long t1 = is_l0 ? (unsigned long long)clock64() : 0ull;
-    if (is_l0) *c_fk += (t1 - t0);
+    if (is_l0 && c_fk) *c_fk += (t1 - t0);
 #endif
     if (fw.solved && warp_solved(fw.solved, lane_mask)) return 3;
 
     if constexpr (prrax::coarse_enabled) {
-        float cc[prrax::n_coarse][3];
         for (int k = prrax::n_coarse - 1; k >= 0; --k) {
             if (((k & 1) == 0) && k < prrax::n_coarse - 1 && fw.solved && warp_solved(fw.solved, lane_mask)) {
 #ifdef PRRAX_STATS
-                if (is_l0) *c_env += ((unsigned long long)clock64() - t1);
+                if (is_l0 && c_env) *c_env += ((unsigned long long)clock64() - t1);
 #endif
                 return 3;
             }
-            prrax::fused_coarse_centre(X, k, cc[k]);
+            if (!prrax::kCoarseWorld[k]) continue;
+            float cck[3];
+            prrax::fused_coarse_centre(X, k, cck, X_STRIDE);
             uint32_t ms = 0u, mc = 0u, mb = 0u, mh = 0u;
             bool near = false;
-            if (prrax::kCoarseWorld[k]) {
-                if (fw.use_masks) {
-                    fw_coarse_masks(fw, cc[k][0], cc[k][1], cc[k][2], prrax::kCoarseRadius[k], ms, mc, mb, mh);
-                    near = ((ms | mc | mb | mh) != 0u);
-                } else {
-                    near = fw_sphere_vs_all(fw, cc[k][0], cc[k][1], cc[k][2], prrax::kCoarseRadius[k]);
-                }
+            if (fw.use_masks) {
+                fw_coarse_masks(fw, cck[0], cck[1], cck[2], prrax::kCoarseRadius[k], ms, mc, mb, mh);
+                near = ((ms | mc | mb | mh) != 0u);
+            } else {
+                near = fw_sphere_vs_all(fw, cck[0], cck[1], cck[2], prrax::kCoarseRadius[k]);
             }
             if (__any_sync(lane_mask, near)) {
                 bool hit = false;
@@ -658,14 +661,18 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                     if (fw.use_masks) {
                         // Box-local link transform via mantis-traced prrax::box_local_frame when >= 3 spheres
                         if (mb != 0u && (e - s) >= 3) {
-                            const float* T_link = X + 12 * static_cast<int>(prrax::kFusedCoarse[5 * k]);
+                            const int fslot = static_cast<int>(prrax::kFusedCoarse[5 * k]);
+                            float T_reg[12];
+                            const float* T_src = X + 12 * fslot * X_STRIDE;
+                            #pragma unroll
+                            for (int i = 0; i < 12; ++i) T_reg[i] = T_src[i * X_STRIDE];
                             uint32_t bm = mb;
                             while (bm) {
                                 const int wb = __ffs(bm) - 1;
                                 bm &= bm - 1;
                                 const float* box = &fw.box[wb * 15];
                                 float X_bl[12];
-                                prrax::box_local_frame(T_link, box, X_bl);
+                                prrax::box_local_frame(T_reg, box, X_bl);
                                 const float hx = box[12], hy = box[13], hz = box[14];
                                 if constexpr (prrax::n_sub_groups > 0) {
                                     const int sg0 = prrax::kSubGroupRanges[2 * k];
@@ -726,7 +733,7 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                             for (int rs = e - 1; rs >= s; --rs) {
                                 if (!prrax::kSphereWorld[rs]) continue;
                                 float wp[3];
-                                prrax::fused_centre(X, rs, wp);
+                                prrax::fused_centre(X, rs, wp, X_STRIDE);
                                 const float rr = prrax::kSphereRadius[rs];
                                 const float rr2 = rr * rr;
                                 uint32_t m = mb;
@@ -759,7 +766,7 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                         for (int rs = e - 1; rs >= s; --rs) {
                             if (!prrax::kSphereWorld[rs]) continue;
                             float wp[3];
-                            prrax::fused_centre(X, rs, wp);
+                            prrax::fused_centre(X, rs, wp, X_STRIDE);
                             if (fw_sphere_vs_all(fw, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs])) {
                                 hit = true;
                                 break;
@@ -789,17 +796,18 @@ __device__ __noinline__ int prrtc_fkcc_warp(
             bool near;
             if (prrax::kSelfPairHasTight[p]) {
                 float pa[3], pb[3];
-                prrax::fused_point(X, &prrax::kSelfPairBsA[5 * p], pa);
-                prrax::fused_point(X, &prrax::kSelfPairBsB[5 * p], pb);
+                prrax::fused_point(X, &prrax::kSelfPairBsA[5 * p], pa, X_STRIDE);
+                prrax::fused_point(X, &prrax::kSelfPairBsB[5 * p], pb, X_STRIDE);
                 const float dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
                 const float rb = prrax::kSelfPairBsA[5 * p + 4] + prrax::kSelfPairBsB[5 * p + 4];
                 near = (dx * dx + dy * dy + dz * dz <= rb * rb);
             } else {
                 const int ci = prrax::kCoarseSelfPairs[p * 2 + 0];
                 const int cj = prrax::kCoarseSelfPairs[p * 2 + 1];
-                const float dx = cc[ci][0] - cc[cj][0];
-                const float dy = cc[ci][1] - cc[cj][1];
-                const float dz = cc[ci][2] - cc[cj][2];
+                float pa[3], pb[3];
+                prrax::fused_coarse_centre(X, ci, pa, X_STRIDE);
+                prrax::fused_coarse_centre(X, cj, pb, X_STRIDE);
+                const float dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
                 const float rb = prrax::kCoarseRadius[ci] + prrax::kCoarseRadius[cj];
                 near = (dx * dx + dy * dy + dz * dz <= rb * rb);
             }
@@ -812,8 +820,8 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                         const int i = prrax::kSelfPairs[q * 2 + 0];
                         const int j = prrax::kSelfPairs[q * 2 + 1];
                         float pi[3], pj[3];
-                        prrax::fused_centre(X, i, pi);
-                        prrax::fused_centre(X, j, pj);
+                        prrax::fused_centre(X, i, pi, X_STRIDE);
+                        prrax::fused_centre(X, j, pj, X_STRIDE);
                         const float ex = pi[0] - pj[0], ey = pi[1] - pj[1], ez = pi[2] - pj[2];
                         const float rs = prrax::kSphereRadius[i] + prrax::kSphereRadius[j];
                         if (ex * ex + ey * ey + ez * ez <= rs * rs) {
@@ -835,8 +843,8 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                 const int i = prrax::kUngatedSelfPairs[q * 2 + 0];
                 const int j = prrax::kUngatedSelfPairs[q * 2 + 1];
                 float pi[3], pj[3];
-                prrax::fused_centre(X, i, pi);
-                prrax::fused_centre(X, j, pj);
+                prrax::fused_centre(X, i, pi, X_STRIDE);
+                prrax::fused_centre(X, j, pj, X_STRIDE);
                 const float ex = pi[0] - pj[0], ey = pi[1] - pj[1], ez = pi[2] - pj[2];
                 const float rs = prrax::kSphereRadius[i] + prrax::kSphereRadius[j];
                 if (__any_sync(lane_mask, ex * ex + ey * ey + ez * ez <= rs * rs)) {
@@ -856,7 +864,7 @@ __device__ __noinline__ int prrtc_fkcc_warp(
             bool hit = false;
             if (prrax::kSphereWorld[rs]) {
                 float wp[3];
-                prrax::fused_centre(X, rs, wp);
+                prrax::fused_centre(X, rs, wp, X_STRIDE);
                 hit = fw_sphere_vs_all(fw, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs]);
             }
             if (__any_sync(lane_mask, hit)) {
@@ -873,8 +881,8 @@ __device__ __noinline__ int prrtc_fkcc_warp(
         for (int k = prrax::n_self_pairs - 1; k >= 0; --k) {
             const int i = prrax::kSelfPairs[2 * k], j = prrax::kSelfPairs[2 * k + 1];
             float a[3], b[3];
-            prrax::fused_centre(X, i, a);
-            prrax::fused_centre(X, j, b);
+            prrax::fused_centre(X, i, a, X_STRIDE);
+            prrax::fused_centre(X, j, b, X_STRIDE);
             const float ex = a[0] - b[0], ey = a[1] - b[1], ez = a[2] - b[2];
             const float rs = prrax::kSphereRadius[i] + prrax::kSphereRadius[j];
             if (__any_sync(lane_mask, ex * ex + ey * ey + ez * ez <= rs * rs)) {
@@ -2138,6 +2146,7 @@ prrax_plan_fast_kernel(
     __shared__ float smem_dmin_sph[SMEM_MAX_SPH];
     __shared__ float smem_dmin_cap[SMEM_MAX_CAP];
     __shared__ float smem_dmin_box[SMEM_MAX_BOX];
+    __shared__ float smem_X[(prrax::n_fused_frames <= 16 ? (12 * (prrax::n_fused_frames + 1)) : 1)][32];
     __shared__ float lo_sh[NQ], hi_sh[NQ];
     __shared__ float sample_sh[NQ], near_sh[NQ], cand_sh[NQ], delta_sh[NQ], curr_sh[NQ], vec_sh[NQ];
 
@@ -2282,9 +2291,9 @@ prrax_plan_fast_kernel(
                     #pragma unroll
                     for (int d = 0; d < NQ; ++d) x[d] = base[d] + t * delta[d];
 #ifdef PRRAX_STATS
-                    rc = prrtc_fkcc_warp(x, fw, mask, &st_cyc_fk, &st_cyc_env, &st_cyc_self);
+                    rc = prrtc_fkcc_warp(x, fw, mask, &smem_X[0][tid], &st_cyc_fk, &st_cyc_env, &st_cyc_self);
 #else
-                    rc = prrtc_fkcc_warp(x, fw, mask);
+                    rc = prrtc_fkcc_warp(x, fw, mask, &smem_X[0][tid]);
 #endif
                 }
                 if (__any_sync(0xffffffffu, rc != 0)) {
