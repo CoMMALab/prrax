@@ -38,6 +38,33 @@ OPTIONAL_ROBOT_KEYS = ("ungated_self_pairs", "self_pair_bs_a", "self_pair_bs_b",
                        "sub_group_ranges", "sub_group_fine_ranges", "sub_group_bs")
 
 _cache: dict[str, tuple[str, ...]] = {}
+_so_by_fast_target: dict[str, Path] = {}
+_direct_fn_cache: dict[str, object] = {}
+
+
+def direct_fast_fn(fast_target: str):
+    """Return the cached ctypes callable ``prrax_plan_fast_direct`` for a registered fast target."""
+    fn = _direct_fn_cache.get(fast_target)
+    if fn is not None:
+        return fn
+    so = _so_by_fast_target.get(fast_target)
+    if so is None:
+        return None
+    import ctypes
+    lib = ctypes.CDLL(str(so))
+    fn = lib.prrax_plan_fast_direct
+    fn.argtypes = [
+        ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_float, ctypes.c_int,
+        ctypes.c_int, ctypes.c_float, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    fn.restype = ctypes.c_int
+    _direct_fn_cache[fast_target] = fn
+    return fn
 
 
 def _table(space: str, ctype: str, name: str, values) -> str:
@@ -267,6 +294,7 @@ def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, e
         so = _build.compile_kernel(str(_SOURCE), {"grim_robot_gen.cuh": header,
                                                   "prrax_gen.cuh": gen}, flags)
         names = _build.register(so, SYMBOLS)
+        _so_by_fast_target[names[5]] = Path(so)
         if traced:
             _validate_fk(robot, mr.n_joints, names[1])
         _cache[key] = names

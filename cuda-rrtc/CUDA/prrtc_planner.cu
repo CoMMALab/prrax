@@ -3462,6 +3462,144 @@ static ffi::Error PrrtcFastImpl(
     return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
 }
 
+// Direct C entry point for eager single-problem prrtc_plan calls: bypasses XLA/JAX FFI dispatch
+// and scratch overhead while running the exact same prrax_init_batch_kernel + prrax_plan_fast_kernel.
+extern "C" __attribute__((visibility("default"))) int prrax_plan_fast_direct(
+    const float* h_in, int in_floats,
+    float* h_out, int out_floats,
+    int max_iterations, float step_size, int num_new_samples,
+    int balance_mode, float tree_ratio, int dynamic_domain,
+    float dd_alpha, float dd_radius, float dd_min_radius,
+    int max_nodes, int max_path, int dim, int num_goals,
+    int mw0, int mw1, int mw2, int mw3
+) {
+    static cudaStream_t s_stream = nullptr;
+    static char* s_ws = nullptr;
+    static size_t s_ws_cap = 0;
+    static float* s_d_in = nullptr;
+    static size_t s_in_cap = 0;
+    static float* s_d_out = nullptr;
+    static float* s_h_out = nullptr;
+    static size_t s_out_cap = 0;
+    static int s_fast_cap = 0;
+
+    if (!s_stream) {
+        cudaStreamCreateWithFlags(&s_stream, cudaStreamNonBlocking);
+        int dev = 0, sms = 0, per_sm = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_plan_fast_kernel, 32, 0);
+        s_fast_cap = std::max(1, sms * per_sm);
+    }
+
+    const int batch = 1;
+    const size_t n = static_cast<size_t>(max_nodes);
+    const size_t cfg_elems = (size_t)dim * n;
+    const size_t par_elems = n;
+    auto align16 = [](size_t x) -> size_t { return (x + 15u) & ~size_t(15u); };
+    const size_t off_ta_cfg = 0;
+    const size_t off_tb_cfg = align16(off_ta_cfg + sizeof(float) * cfg_elems);
+    const size_t off_ta_par = align16(off_tb_cfg + sizeof(float) * cfg_elems);
+    const size_t off_tb_par = align16(off_ta_par + sizeof(int) * par_elems);
+    const size_t off_radii  = align16(off_tb_par + sizeof(int) * par_elems);
+    const size_t off_meta_i = align16(off_radii  + sizeof(float) * (size_t)2 * n);
+    const size_t off_ints   = align16(off_meta_i + sizeof(int) * 10);
+    const size_t off_times  = align16(off_ints   + sizeof(int) * 2);
+    const size_t off_ktime  = align16(off_times  + sizeof(unsigned long long) * 2);
+    const size_t total_bytes = align16(off_ktime + sizeof(float));
+
+    if (total_bytes > s_ws_cap) {
+        if (s_ws) cudaFree(s_ws);
+        if (cudaMalloc(&s_ws, total_bytes) != cudaSuccess) { s_ws = nullptr; s_ws_cap = 0; return -1; }
+        s_ws_cap = total_bytes;
+    }
+    const size_t in_bytes = sizeof(float) * (size_t)in_floats;
+    if (in_bytes > s_in_cap) {
+        if (s_d_in) cudaFree(s_d_in);
+        if (cudaMalloc(&s_d_in, in_bytes) != cudaSuccess) { s_d_in = nullptr; s_in_cap = 0; return -2; }
+        s_in_cap = in_bytes;
+    }
+    const size_t out_bytes = sizeof(float) * (size_t)out_floats;
+    if (out_bytes > s_out_cap) {
+        if (s_d_out) cudaFree(s_d_out);
+        if (s_h_out) cudaFreeHost(s_h_out);
+        if (cudaMalloc(&s_d_out, out_bytes) != cudaSuccess) { s_d_out = nullptr; s_out_cap = 0; return -3; }
+        if (cudaHostAlloc(&s_h_out, out_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            cudaFree(s_d_out); s_d_out = nullptr; s_h_out = nullptr; s_out_cap = 0; return -4;
+        }
+        s_out_cap = out_bytes;
+    }
+
+    cudaMemcpyAsync(s_d_in, h_in, in_bytes, cudaMemcpyHostToDevice, s_stream);
+
+    float* ta_cfg = reinterpret_cast<float*>(s_ws + off_ta_cfg);
+    float* tb_cfg = reinterpret_cast<float*>(s_ws + off_tb_cfg);
+    int*   ta_par = reinterpret_cast<int*>(s_ws + off_ta_par);
+    int*   tb_par = reinterpret_cast<int*>(s_ws + off_tb_par);
+    float* radii  = reinterpret_cast<float*>(s_ws + off_radii);
+    int*   meta_i = reinterpret_cast<int*>(s_ws + off_meta_i);
+    int*   ints   = reinterpret_cast<int*>(s_ws + off_ints);
+    unsigned long long* times = reinterpret_cast<unsigned long long*>(s_ws + off_times);
+    float* ktime  = reinterpret_cast<float*>(s_ws + off_ktime);
+
+    const float* in = s_d_in;
+    const float* starts_in = in; in += dim;
+    const float* goals_in  = in; in += num_goals * dim;
+    const float* min_in    = in; in += dim;
+    const float* max_in    = in; in += dim;
+    const float* w_sph     = in; in += mw0 * 4;
+    const float* w_cap     = in; in += mw1 * 7;
+    const float* w_box     = in; in += mw2 * 15;
+    const float* w_hs      = in; in += mw3 * 6;
+    const float* counts_in = in; in += 4;
+    const float* best_in   = in;
+
+    BatchLayout L;
+    L.ta_cfg = ta_cfg; L.tb_cfg = tb_cfg;
+    L.wps_a = nullptr; L.wps_b = nullptr; L.radii = radii;
+    L.cost = nullptr;
+    L.ta_par = ta_par; L.tb_par = tb_par;
+    L.sizes = meta_i; L.completed = meta_i + 2; L.iters = meta_i + 4;
+    L.conn = meta_i + 5; L.solved = meta_i + 8;
+    int* path_len = meta_i + 9;
+    L.work = ints; L.active = ints + 1;
+    L.t_start = times; L.t_end = times + 1;
+    L.starts = starts_in; L.goals = goals_in; L.cons = nullptr; L.best = best_in;
+    L.w_sph = w_sph; L.w_cap = w_cap; L.w_box = w_box; L.w_hs = w_hs;
+    L.counts = counts_in; L.heightmap = nullptr;
+    L.batch = batch; L.dim = dim; L.num_goals = num_goals; L.max_nodes = max_nodes; L.wps_size = 1;
+    L.max_w[0] = mw0; L.max_w[1] = mw1; L.max_w[2] = mw2; L.max_w[3] = mw3;
+
+    const int skip_par_clear = (max_nodes > 16384) ? 1 : 0;
+    if (skip_par_clear) {
+        cudaMemsetAsync(ta_par, 0xff, sizeof(int) * par_elems, s_stream);
+        cudaMemsetAsync(tb_par, 0xff, sizeof(int) * par_elems, s_stream);
+    }
+    prrax_init_batch_kernel<<<1, 256, 0, s_stream>>>(L, skip_par_clear);
+
+    const int fast_grid = std::min(num_new_samples, s_fast_cap);
+    const int meta_stride = 16 + max_path * dim;
+#ifdef PRRAX_STATS
+    unsigned long long* d_stats = prrax_stats_prepare(s_stream);
+#else
+    unsigned long long* d_stats = nullptr;
+#endif
+    const unsigned int call_seed = ++g_prrax_call_counter;
+    prrax_ev_begin(s_stream);
+    prrax_plan_fast_kernel<<<fast_grid, 32, 0, s_stream>>>(
+        L, min_in, max_in, nullptr, path_len, ktime, max_path,
+        max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
+        dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
+        s_d_out, meta_stride, d_stats, call_seed);
+    prrax_ev_end(s_stream);
+
+    cudaMemcpyAsync(s_h_out, s_d_out, out_bytes, cudaMemcpyDeviceToHost, s_stream);
+    const cudaError_t e = cudaStreamSynchronize(s_stream);
+    if (e != cudaSuccess) return -5;
+    memcpy(h_out, s_h_out, out_bytes);
+    return 0;
+}
+
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     PrrtcFastFfi, PrrtcFastImpl,
     ffi::Ffi::Bind()

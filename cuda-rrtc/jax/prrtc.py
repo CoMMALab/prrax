@@ -391,24 +391,51 @@ def _solve(
 
         if batch == 1:
             wparts, counts, mws = _pack_single_world(contexts[0])
-            inp = np.concatenate((start_configs.ravel(), goal_configs.ravel(), min_vals.ravel(), max_vals.ravel(),
-                                  *wparts, counts, _FLT_MAX_1))
+            inp = np.ascontiguousarray(np.concatenate((
+                start_configs.ravel(), goal_configs.ravel(), min_vals.ravel(), max_vals.ravel(),
+                *wparts, counts, _FLT_MAX_1,
+            )), dtype=np.float32)
+            direct = _grim_build.direct_fast_fn(names[5])
+            if direct is not None:
+                out_len = 16 + int(max_path_points) * dim
+                out_1d = np.empty(out_len, dtype=np.float32)
+                rc = direct(
+                    inp.ctypes.data, int(inp.size),
+                    out_1d.ctypes.data, out_len,
+                    int(max_iterations), float(step_size), int(num_new_samples),
+                    int(balance_mode), float(tree_ratio), int(bool(dynamic_domain)),
+                    float(dd_alpha), float(dd_radius), float(dd_min_radius),
+                    int(max_nodes), int(max_path_points), int(dim), int(goal_configs.shape[1]),
+                    int(mws[0]), int(mws[1]), int(mws[2]), int(mws[3]),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"prrax_plan_fast_direct failed with code {rc}")
+                out = out_1d.reshape(1, out_len)
+            else:
+                fcall = _fast_planner_call(
+                    names[5], batch, dim, int(max_nodes), bool(jit_trace), int(max_path_points),
+                    max_iterations=int(max_iterations), step_size=float(step_size),
+                    num_new_samples=int(num_new_samples), balance_mode=int(balance_mode),
+                    tree_ratio=float(tree_ratio), dynamic_domain=int(bool(dynamic_domain)),
+                    dd_alpha=float(dd_alpha), dd_radius=float(dd_radius), dd_min_radius=float(dd_min_radius),
+                    num_goals=int(goal_configs.shape[1]), mw0=mws[0], mw1=mws[1], mw2=mws[2], mw3=mws[3],
+                )
+                out = np.asarray(fcall(inp))
         else:
             worlds = _pack_worlds(contexts)
             mws = [w.shape[1] for w in worlds[:4]]
             best = np.full(batch, np.finfo(np.float32).max, np.float32)
             inp = np.concatenate([a.astype(np.float32, copy=False).ravel() for a in (
                 start_configs, goal_configs, min_vals, max_vals, *worlds, best)])
-
-        fcall = _fast_planner_call(
-            names[5], batch, dim, int(max_nodes), bool(jit_trace), int(max_path_points),
-            max_iterations=int(max_iterations), step_size=float(step_size),
-            num_new_samples=int(num_new_samples), balance_mode=int(balance_mode),
-            tree_ratio=float(tree_ratio), dynamic_domain=int(bool(dynamic_domain)),
-            dd_alpha=float(dd_alpha), dd_radius=float(dd_radius), dd_min_radius=float(dd_min_radius),
-            num_goals=int(goal_configs.shape[1]), mw0=mws[0], mw1=mws[1], mw2=mws[2], mw3=mws[3],
-        )
-        out = np.asarray(fcall(inp))
+            fcall = _fast_planner_call(
+                names[5], batch, dim, int(max_nodes), bool(jit_trace), int(max_path_points),
+                max_iterations=int(max_iterations), step_size=float(step_size),
+                num_new_samples=int(num_new_samples), balance_mode=int(balance_mode),
+                tree_ratio=float(tree_ratio), dynamic_domain=int(bool(dynamic_domain)),
+                dd_alpha=float(dd_alpha), dd_radius=float(dd_radius), dd_min_radius=float(dd_min_radius),
+                num_goals=int(goal_configs.shape[1]), mw0=mws[0], mw1=mws[1], mw2=mws[2], mw3=mws[3],
+            )
+            out = np.asarray(fcall(inp))
         results = []
         overflow = False
         for i in range(batch):
