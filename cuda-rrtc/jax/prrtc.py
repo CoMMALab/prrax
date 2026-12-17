@@ -345,7 +345,7 @@ def _solve(
     start_configs, goal_configs, contexts, *, max_iterations, step_size, num_new_samples,
     granularity, max_nodes, balance_mode, tree_ratio, dynamic_domain, dd_alpha, dd_radius,
     dd_min_radius, min_vals, max_vals, jit_trace, collision_checker, collision_margin,
-    constraints, projection, return_trees=False, max_path_points=512, ao_passes=0,
+    constraints, projection, return_trees=False, max_path_points=128, ao_passes=0,
     cost_bound=None, shortcut_rounds=0, warps_per_problem=1, edge_tier=("thread", 1),
 ) -> list[PRRTCResult]:
     collision_mode = _resolve_collision_mode(collision_checker)
@@ -545,10 +545,10 @@ def prrtc_plan(
     start_config: Float[Array, "*batch dim"],
     goal_configs: Float[Array, "num_goals dim"],
     max_iterations: int = 1_000_000,
-    step_size: float = 0.5,
-    num_new_samples: int = 128,
+    step_size: float = 1.0,
+    num_new_samples: int = 96,
     granularity: int = 16,
-    max_nodes: int = 16_384,
+    max_nodes: int = 8_192,
     balance_mode: int = 1,
     tree_ratio: float = 0.5,
     dynamic_domain: bool = True,

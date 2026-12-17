@@ -1641,11 +1641,11 @@ __global__ void prrax_init_batch_kernel(BatchLayout L, int skip_par_clear = 0) {
     init_problem(L.starts + p * L.dim, L.goals + (size_t)p * L.num_goals * L.dim, ta, tb, ta_par, tb_par,
                  L.radii + p * n, L.radii + (L.batch + p) * n, L.sizes + p * 2, L.completed + p * 2,
                  L.iters + p, L.conn + p * 3, L.solved + p, L.t_start + p, L.num_goals, L.dim, L.max_nodes);
-    for (int g = threadIdx.x; g < L.num_goals; g += blockDim.x) L.cost[(L.batch + p) * n + g] = 0.0f;
-    if (threadIdx.x == 0) {
-        L.cost[p * n] = 0.0f;
-        if (L.best[p] < 0.0f) { L.solved[p] = -1; L.t_end[p] = L.t_start[p]; }   // AO-x pass: skip
+    if (L.cost) {
+        for (int g = threadIdx.x; g < L.num_goals; g += blockDim.x) L.cost[(L.batch + p) * n + g] = 0.0f;
+        if (threadIdx.x == 0) L.cost[p * n] = 0.0f;
     }
+    if (threadIdx.x == 0 && L.best[p] < 0.0f) { L.solved[p] = -1; L.t_end[p] = L.t_start[p]; }   // AO-x pass: skip
     __syncthreads();
 }
 
@@ -2781,21 +2781,45 @@ static ffi::Error PrrtcFastImpl(
     int batch, int dim, int num_goals, int mw0, int mw1, int mw2, int mw3
 ) {
     PrraxScratchScope scope(scratch);
-    PlannerPool& g_pool = *prrax_pool_cur;
     const size_t n = max_nodes;
     const size_t cfg_elems = (size_t)batch * dim * n;
     const size_t par_elems = (size_t)batch * n;
 
-    cudaError_t e = g_pool.reserve(batch, (size_t)4 * batch * max_nodes, 32);
-    if (e != cudaSuccess) return ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
+    // Cache fast kernel occupancy once per thread (avoid cudaGetDevice on every solve).
+    static thread_local int fast_cap = 0;
+    if (fast_cap == 0) {
+        int dev = 0, sms = 0, per_sm = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_plan_fast_kernel, 32, 0);
+        fast_cap = std::max(1, sms * per_sm);
+    }
 
-    float* ta_cfg = static_cast<float*>(prrax_scratch(sizeof(float) * cfg_elems));
-    float* tb_cfg = static_cast<float*>(prrax_scratch(sizeof(float) * cfg_elems));
-    int*   ta_par = static_cast<int*>(prrax_scratch(sizeof(int) * par_elems));
-    int*   tb_par = static_cast<int*>(prrax_scratch(sizeof(int) * par_elems));
-    int*   meta_i = static_cast<int*>(prrax_scratch(sizeof(int) * batch * 10));
-    float* ktime  = static_cast<float*>(prrax_scratch(sizeof(float) * batch));
-    if (prrax_scratch_failed()) return ffi::Error(ffi::ErrorCode::kInternal, "XLA scratch allocation failed");
+    // Single combined XLA scratch allocation (16-byte aligned regions).
+    auto align16 = [](size_t x) -> size_t { return (x + 15u) & ~size_t(15u); };
+    const size_t off_ta_cfg = 0;
+    const size_t off_tb_cfg = align16(off_ta_cfg + sizeof(float) * cfg_elems);
+    const size_t off_ta_par = align16(off_tb_cfg + sizeof(float) * cfg_elems);
+    const size_t off_tb_par = align16(off_ta_par + sizeof(int) * par_elems);
+    const size_t off_radii  = align16(off_tb_par + sizeof(int) * par_elems);
+    const size_t off_meta_i = align16(off_radii  + sizeof(float) * (size_t)2 * batch * n);
+    const size_t off_ints   = align16(off_meta_i + sizeof(int) * batch * 10);
+    const size_t off_times  = align16(off_ints   + sizeof(int) * batch * 2);
+    const size_t off_ktime  = align16(off_times  + sizeof(unsigned long long) * batch * 2);
+    const size_t total_bytes = align16(off_ktime + sizeof(float) * batch);
+
+    char* base = static_cast<char*>(prrax_scratch(total_bytes));
+    if (!base) return ffi::Error(ffi::ErrorCode::kInternal, "XLA scratch allocation failed");
+
+    float* ta_cfg = reinterpret_cast<float*>(base + off_ta_cfg);
+    float* tb_cfg = reinterpret_cast<float*>(base + off_tb_cfg);
+    int*   ta_par = reinterpret_cast<int*>(base + off_ta_par);
+    int*   tb_par = reinterpret_cast<int*>(base + off_tb_par);
+    float* radii  = reinterpret_cast<float*>(base + off_radii);
+    int*   meta_i = reinterpret_cast<int*>(base + off_meta_i);
+    int*   ints   = reinterpret_cast<int*>(base + off_ints);
+    unsigned long long* times = reinterpret_cast<unsigned long long*>(base + off_times);
+    float* ktime  = reinterpret_cast<float*>(base + off_ktime);
 
     const float* in = inputs.typed_data();
     const float* starts_in = in;                 in += (size_t)batch * dim;
@@ -2811,8 +2835,8 @@ static ffi::Error PrrtcFastImpl(
 
     BatchLayout L;
     L.ta_cfg = ta_cfg; L.tb_cfg = tb_cfg;
-    L.wps_a = nullptr; L.wps_b = nullptr; L.radii = g_pool.radii;
-    L.cost = g_pool.radii + (size_t)2 * batch * max_nodes;
+    L.wps_a = nullptr; L.wps_b = nullptr; L.radii = radii;
+    L.cost = nullptr;
     L.ta_par = ta_par; L.tb_par = tb_par;
     L.sizes     = meta_i;
     L.completed = meta_i + batch * 2;
@@ -2820,8 +2844,8 @@ static ffi::Error PrrtcFastImpl(
     L.conn      = meta_i + batch * 5;
     L.solved    = meta_i + batch * 8;
     int* path_len = meta_i + batch * 9;
-    L.work = g_pool.ints; L.active = g_pool.ints + batch;
-    L.t_start = g_pool.times; L.t_end = g_pool.times + batch;
+    L.work = ints; L.active = ints + batch;
+    L.t_start = times; L.t_end = times + batch;
     L.starts = starts_in; L.goals = goals_in; L.cons = nullptr; L.best = best_in;
     L.w_sph = w_sph; L.w_cap = w_cap; L.w_box = w_box; L.w_hs = w_hs;
     L.counts = counts_in; L.heightmap = nullptr;
@@ -2835,7 +2859,7 @@ static ffi::Error PrrtcFastImpl(
     }
     prrax_init_batch_kernel<<<batch, 256, 0, stream>>>(L, skip_par_clear);
 
-    const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * num_new_samples, g_pool.fast_cap));
+    const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * num_new_samples, fast_cap));
     const int meta_stride = 16 + max_path * dim;
     prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
         L, min_in, max_in, nullptr, path_len, ktime, max_path,
@@ -2843,7 +2867,7 @@ static ffi::Error PrrtcFastImpl(
         dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
         out_buf->typed_data(), meta_stride);
 
-    e = cudaGetLastError();
+    const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
 }
 
