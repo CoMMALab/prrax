@@ -2345,7 +2345,7 @@ prrax_plan_fast_kernel(
 #endif
                 return -1;
             }
-            if (tid < NQ) cfgs[(size_t)tid * n + node] = cfg[tid];
+            for (int d = tid; d < NQ; d += 32) cfgs[(size_t)d * n + node] = cfg[d];
             __threadfence();
             __syncwarp();
             if (tid == 0) {
@@ -2388,10 +2388,10 @@ prrax_plan_fast_kernel(
             const float cd = sqrtf(best_sq);
             const float eff_step = step_size * (1.0f - 1e-5f);
             const int n_ext = (eff_step > 1e-8f && cd > 1e-8f) ? static_cast<int>(ceilf(cd / eff_step)) : 0;
-            if (tid < NQ) {
-                curr_sh[tid] = from_cfg[tid];
-                const float tgt = __ldcg(&o_cfgs[(size_t)tid * n + best_i]);
-                vec_sh[tid] = (n_ext > 0) ? (tgt - from_cfg[tid]) / static_cast<float>(n_ext) : 0.0f;
+            for (int d = tid; d < NQ; d += 32) {
+                curr_sh[d] = from_cfg[d];
+                const float tgt = __ldcg(&o_cfgs[(size_t)d * n + best_i]);
+                vec_sh[d] = (n_ext > 0) ? (tgt - from_cfg[d]) / static_cast<float>(n_ext) : 0.0f;
             }
             __syncwarp();
 
@@ -2407,7 +2407,7 @@ prrax_plan_fast_kernel(
 #endif
                     return false;
                 }
-                if (tid < NQ) curr_sh[tid] += vec_sh[tid];
+                for (int d = tid; d < NQ; d += 32) curr_sh[d] += vec_sh[d];
                 __syncwarp();
                 const int eidx = append_node(t_tree, ext_parent, curr_sh);
                 if (eidx < 0) return false;
@@ -2480,22 +2480,25 @@ prrax_plan_fast_kernel(
             }
 
             if (do_direct) {
-                if (tid < NQ) near_sh[tid] = ta_cfg[(size_t)tid * n];
+                for (int d = tid; d < NQ; d += 32) near_sh[d] = ta_cfg[(size_t)d * n];
                 __syncwarp();
                 connect_from(0, 0, near_sh, iters_cur);
                 did_direct = true;
                 continue;
             }
 
-            // Parallel Cranley-Patterson shifted Halton sampling (lanes 0..NQ-1 simultaneously)
+            // Parallel Cranley-Patterson shifted Halton sampling (all NQ dims)
 #ifdef PRRAX_STATS
             unsigned long long t_sp0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
 #endif
-            if (tid < NQ) {
-                float val = halton_fast(tid, halton_st) + cp_shift;
+            for (int d = tid; d < NQ; d += 32) {
+                int st_d = halton_st;
+                const float sh = (d < 32) ? cp_shift : cp_shift_hash(static_cast<unsigned int>(bid), static_cast<unsigned int>(d), call_seed);
+                float val = halton_fast(d, st_d) + sh;
                 if (val >= 1.0f) val -= 1.0f;
-                sample_sh[tid] = lo_sh[tid] + val * (hi_sh[tid] - lo_sh[tid]);
+                sample_sh[d] = lo_sh[d] + val * (hi_sh[d] - lo_sh[d]);
             }
+            ++halton_st;
 #ifdef PRRAX_STATS
             __syncwarp();
             if (tid == 0) st_cyc_sample += ((unsigned long long)clock64() - t_sp0);
@@ -2570,11 +2573,11 @@ prrax_plan_fast_kernel(
             }
 
             const float sc = (nd > 1e-8f) ? fminf(1.0f, (step_size * (1.0f - 1e-5f)) / nd) : 1.0f;
-            if (tid < NQ) {
-                const float base = __ldcg(&t_cfgs[(size_t)tid * n + best_i]);
-                near_sh[tid]  = base;
-                cand_sh[tid]  = base + (sample_sh[tid] - base) * sc;
-                delta_sh[tid] = cand_sh[tid] - base;
+            for (int d = tid; d < NQ; d += 32) {
+                const float base = __ldcg(&t_cfgs[(size_t)d * n + best_i]);
+                near_sh[d]  = base;
+                cand_sh[d]  = base + (sample_sh[d] - base) * sc;
+                delta_sh[d] = cand_sh[d] - base;
             }
             __syncwarp();
 
@@ -3598,6 +3601,134 @@ extern "C" __attribute__((visibility("default"))) int prrax_plan_fast_direct(
     if (e != cudaSuccess) return -5;
     memcpy(h_out, s_h_out, out_bytes);
     return 0;
+}
+
+// Batch GPU kernel exposing the exact fast-path collision checker (prrtc_fkcc_warp + FastWorld)
+// for million-config generality validation against mantis's full sphere_collision.
+__global__ void __launch_bounds__(32)
+prrax_fast_cc_batch_kernel(
+    const float* __restrict__ qs, int n,
+    const float* __restrict__ g_sph, int ns,
+    const float* __restrict__ g_cap, int nc,
+    const float* __restrict__ g_box, int nb,
+    const float* __restrict__ g_hs,  int nh,
+    uint8_t* __restrict__ out_hit
+) {
+    constexpr int NQ = grim::robot::n_q;
+    constexpr int SMEM_MAX_SPH = 32;
+    constexpr int SMEM_MAX_CAP = 32;
+    constexpr int SMEM_MAX_BOX = 32;
+    constexpr int SMEM_MAX_HS  = 16;
+
+    const int tid = threadIdx.x;
+    __shared__ float smem_sph[SMEM_MAX_SPH * 4];
+    __shared__ float smem_cap[SMEM_MAX_CAP * 8];
+    __shared__ float smem_box[SMEM_MAX_BOX * 15];
+    __shared__ float smem_hs[SMEM_MAX_HS * 6];
+    __shared__ float smem_dmin_sph[SMEM_MAX_SPH];
+    __shared__ float smem_dmin_cap[SMEM_MAX_CAP];
+    __shared__ float smem_dmin_box[SMEM_MAX_BOX];
+    __shared__ float smem_X[(prrax::n_fused_frames <= 16 ? (12 * (prrax::n_fused_frames + 1)) : 1)][32];
+
+    const bool sph_sm = (ns > 0 && ns <= SMEM_MAX_SPH);
+    const bool cap_sm = (nc > 0 && nc <= SMEM_MAX_CAP);
+    const bool box_sm = (nb > 0 && nb <= SMEM_MAX_BOX);
+    const bool hs_sm  = (nh > 0 && nh <= SMEM_MAX_HS);
+
+    if (sph_sm) {
+        for (int i = tid; i < ns * 4; i += 32) smem_sph[i] = g_sph[i];
+        __syncwarp();
+        if (tid < ns) {
+            const float* o = &smem_sph[tid * 4];
+            smem_dmin_sph[tid] = fmaxf(0.0f, sqrtf(o[0]*o[0] + o[1]*o[1] + o[2]*o[2]) - o[3] - 1e-5f);
+        }
+        __syncwarp();
+        if (tid == 0) for (int i = ns - 2; i >= 0; --i) smem_dmin_sph[i] = fminf(smem_dmin_sph[i], smem_dmin_sph[i + 1]);
+    }
+    if (cap_sm) {
+        if (tid < nc) {
+            const float* c = &g_cap[tid * 7];
+            float* dst = &smem_cap[tid * 8];
+            const float vx = c[3] - c[0], vy = c[4] - c[1], vz = c[5] - c[2];
+            const float len2 = vx * vx + vy * vy + vz * vz;
+            const float inv_l2 = (len2 > 1e-12f) ? (1.0f / len2) : 0.0f;
+            dst[0] = c[0]; dst[1] = c[1]; dst[2] = c[2];
+            dst[3] = vx;   dst[4] = vy;   dst[5] = vz;
+            dst[6] = inv_l2; dst[7] = c[6];
+            const float t = fmaxf(0.0f, fminf(1.0f, -(c[0]*vx + c[1]*vy + c[2]*vz) * inv_l2));
+            const float cx = c[0] + t * vx, cy = c[1] + t * vy, cz = c[2] + t * vz;
+            smem_dmin_cap[tid] = fmaxf(0.0f, sqrtf(cx*cx + cy*cy + cz*cz) - c[6] - 1e-5f);
+        }
+        __syncwarp();
+        if (tid == 0) for (int i = nc - 2; i >= 0; --i) smem_dmin_cap[i] = fminf(smem_dmin_cap[i], smem_dmin_cap[i + 1]);
+    }
+    if (box_sm) {
+        for (int i = tid; i < nb * 15; i += 32) smem_box[i] = g_box[i];
+        __syncwarp();
+        if (tid < nb) {
+            const float* b = &smem_box[tid * 15];
+            const float mq1 = fmaxf(fabsf(b[0]*b[3] + b[1]*b[4] + b[2]*b[5]) - b[12], 0.0f);
+            const float mq2 = fmaxf(fabsf(b[0]*b[6] + b[1]*b[7] + b[2]*b[8]) - b[13], 0.0f);
+            const float mq3 = fmaxf(fabsf(b[0]*b[9] + b[1]*b[10] + b[2]*b[11]) - b[14], 0.0f);
+            smem_dmin_box[tid] = fmaxf(0.0f, sqrtf(mq1*mq1 + mq2*mq2 + mq3*mq3) - 1e-5f);
+        }
+        __syncwarp();
+        if (tid == 0) for (int i = nb - 2; i >= 0; --i) smem_dmin_box[i] = fminf(smem_dmin_box[i], smem_dmin_box[i + 1]);
+    }
+    if (hs_sm) for (int i = tid; i < nh * 6; i += 32) smem_hs[i] = g_hs[i];
+    __syncwarp();
+
+    FastWorld fw;
+    fw.sph = sph_sm ? smem_sph : g_sph;
+    fw.cap = cap_sm ? smem_cap : g_cap;
+    fw.box = box_sm ? smem_box : g_box;
+    fw.hs  = hs_sm  ? smem_hs  : g_hs;
+    fw.dmin_sph = sph_sm ? smem_dmin_sph : nullptr;
+    fw.dmin_cap = cap_sm ? smem_dmin_cap : nullptr;
+    fw.dmin_box = box_sm ? smem_dmin_box : nullptr;
+    fw.ns = ns; fw.nc = nc; fw.nb = nb; fw.nh = nh;
+    fw.cap_precomp = cap_sm ? 1 : 0;
+    fw.use_masks = (ns <= 32 && nc <= 32 && nb <= 32 && nh <= 32) ? 1 : 0;
+    fw.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0 || prrax::n_ungated_self_pairs > 0)) ? 1 : 0;
+    fw.solved = nullptr;
+
+    const int idx = blockIdx.x * 32 + tid;
+    if (idx < n) {
+        const float* q = qs + (size_t)idx * NQ;
+        const int rc = prrtc_fkcc_warp(q, fw, 1u << tid, &smem_X[0][tid]);
+        out_hit[idx] = (rc != 0) ? 1 : 0;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) int prrax_fast_cc_batch(
+    const float* h_qs, int n,
+    const float* h_sph, int ns,
+    const float* h_cap, int nc,
+    const float* h_box, int nb,
+    const float* h_hs,  int nh,
+    uint8_t* h_hit
+) {
+    if (n <= 0) return 0;
+    constexpr int NQ = grim::robot::n_q;
+    float *d_qs = nullptr, *d_sph = nullptr, *d_cap = nullptr, *d_box = nullptr, *d_hs = nullptr;
+    uint8_t* d_hit = nullptr;
+    cudaMalloc(&d_qs, sizeof(float) * (size_t)n * NQ);
+    cudaMalloc(&d_hit, sizeof(uint8_t) * (size_t)n);
+    cudaMemcpy(d_qs, h_qs, sizeof(float) * (size_t)n * NQ, cudaMemcpyHostToDevice);
+    if (ns > 0) { cudaMalloc(&d_sph, sizeof(float) * ns * 4);  cudaMemcpy(d_sph, h_sph, sizeof(float) * ns * 4, cudaMemcpyHostToDevice); }
+    if (nc > 0) { cudaMalloc(&d_cap, sizeof(float) * nc * 7);  cudaMemcpy(d_cap, h_cap, sizeof(float) * nc * 7, cudaMemcpyHostToDevice); }
+    if (nb > 0) { cudaMalloc(&d_box, sizeof(float) * nb * 15); cudaMemcpy(d_box, h_box, sizeof(float) * nb * 15, cudaMemcpyHostToDevice); }
+    if (nh > 0) { cudaMalloc(&d_hs,  sizeof(float) * nh * 6);  cudaMemcpy(d_hs,  h_hs,  sizeof(float) * nh * 6, cudaMemcpyHostToDevice); }
+    const int blocks = (n + 31) / 32;
+    prrax_fast_cc_batch_kernel<<<blocks, 32>>>(d_qs, n, d_sph, ns, d_cap, nc, d_box, nb, d_hs, nh, d_hit);
+    const cudaError_t err = cudaDeviceSynchronize();
+    if (err == cudaSuccess) cudaMemcpy(h_hit, d_hit, sizeof(uint8_t) * (size_t)n, cudaMemcpyDeviceToHost);
+    cudaFree(d_qs); cudaFree(d_hit);
+    if (d_sph) cudaFree(d_sph);
+    if (d_cap) cudaFree(d_cap);
+    if (d_box) cudaFree(d_box);
+    if (d_hs)  cudaFree(d_hs);
+    return (err == cudaSuccess) ? 0 : -1;
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
