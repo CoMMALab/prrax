@@ -1757,6 +1757,13 @@ __global__ void prrax_shortcut_batch_kernel(
             __syncthreads();
         }
         if (!project && !reached) reached = prrax_cons::sq_dist(cur_sh, tgt_sh) < 1e-12f;
+        // a already within eps of b: the segment is b alone (checked below), never empty -- an
+        // empty piece would drop b (the goal, for a final shortcut) from the rebuilt path
+        if (reached && project && nseg_sh == 0) {
+            __syncthreads();
+            if (tid == 0) nseg_sh = 1;
+            __syncthreads();
+        }
         if (reached && project && nseg_sh > 0) {
             if (tid == 0) any_sh = 0;
             __syncthreads();
