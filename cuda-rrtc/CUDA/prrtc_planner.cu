@@ -1325,7 +1325,7 @@ __device__ void plan_problem(
                                               // cc_group_T: one edge check at a time), or nullptr
     bool block_budget = false,                // the launch plans only this problem: each block counts its
                                               // own max_iterations (no shared work counter to contend on)
-    int sampler = 0                           // 0: pRRTC's Halton (per-block shuffled prime bases);
+    int sampler = 1                           // 0: pRRTC's Halton (per-block shuffled prime bases);
                                               // 1: Cranley-Patterson-shifted Halton (shared bases)
 ) {
     const int tid = threadIdx.x;
@@ -2134,7 +2134,7 @@ __global__ void prrax_plan_batch_kernel(
     BatchLayout L, const float* __restrict__ min_vals, const float* __restrict__ max_vals,
     int collision_mode, float collision_margin, int max_iterations, float step_size,
     int num_new_samples, int balance_mode, float tree_ratio, int dynamic_domain,
-    float dd_alpha, float dd_radius, float dd_min_radius, int granularity, int sampler = 0)
+    float dd_alpha, float dd_radius, float dd_min_radius, int granularity, int sampler = 1)
 {
     __shared__ int p_sh;
 #ifdef PRRAX_EDGE_TRACED
@@ -2662,7 +2662,7 @@ struct PrraxPlanSettings {
     int warps_per_problem;   // block = 32 * this threads (1, 2, 4); 0 (unset) = 1
     int heightmap = 0;       // 1: the packed inputs end with a heightmap block (CollisionContext::heightmap)
     int fast_path = 0;       // ignored: one planner kernel serves every problem (kept for positional initialisers)
-    int sampler = 0;         // 0: pRRTC's shuffled-prime Halton; 1: Cranley-Patterson-shifted Halton
+    int sampler = 1;         // 1 (default): Cranley-Patterson-shifted Halton; 0: pRRTC's shuffled-prime Halton
 };
 
 // The planner on raw device pointers: setup, persistent planning, path tracing and (optionally)

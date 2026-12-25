@@ -356,7 +356,7 @@ def _solve(
     dd_min_radius, min_vals, max_vals, jit_trace, collision_checker, collision_margin,
     constraints, projection, return_trees=False, max_path_points=8192, ao_passes=0,
     cost_bound=None, shortcut_rounds=0, warps_per_problem=1, edge_tier=("thread", 1), backend="jax",
-    sampler="halton",
+    sampler="halton_cp",
 ) -> list[PRRTCResult]:
     collision_mode = _resolve_collision_mode(collision_checker)
     if any(c is None for c in contexts):
@@ -553,7 +553,7 @@ def prrtc_plan(
     edge_tier: tuple = ("thread", 1),
     max_path_points: int = 8192,
     backend: str = "jax",
-    sampler: str = "halton",
+    sampler: str = "halton_cp",
 ) -> PRRTCResult:
     """
     Plan a path using the parallel RRTC (pRRTC) algorithm.
@@ -606,9 +606,10 @@ def prrtc_plan(
             ``prrax_plan_direct``: no JAX dispatch, for benchmarks and latency-bound callers).
             Both run the same launcher; ``"c"`` returns no trees (``return_trees`` and
             ``ao_passes`` go through JAX).
-        sampler: ``"halton"`` (pRRTC's: each block assigns the prime bases to the dimensions in
-            its own shuffled order) or ``"halton_cp"`` (every block the same bases, shifted mod 1
-            by a per-block hash; on the MBM Panda set it needs fewer iterations per solve).
+        sampler: ``"halton_cp"`` (default: every block the same prime bases, shifted mod 1 by a
+            per-block hash; on the MBM Panda set it needs fewer iterations per solve) or
+            ``"halton"`` (pRRTC's: each block assigns the bases to the dimensions in its own
+            shuffled order).
 
     Returns:
         PRRTCResult (path from start root to a goal root when solved).
@@ -661,7 +662,7 @@ def prrtc_plan_batch(
     edge_tier: tuple = ("thread", 1),
     max_path_points: int = 8192,
     backend: str = "jax",
-    sampler: str = "halton",
+    sampler: str = "halton_cp",
 ) -> list[PRRTCResult]:
     """
     Plan paths for a batch of independent start/goal pairs in parallel on the GPU.
