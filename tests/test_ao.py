@@ -10,6 +10,10 @@ for MR. POP's path simplification (``shortcut_rounds``), alone and between AO-x 
 
 from __future__ import annotations
 
+import pytest
+
+pytestmark = pytest.mark.requires_mcvamp  # loads McVAMP problem sets from the mcvamp submodule
+
 import jax
 import jax.numpy as jnp
 import numpy as np

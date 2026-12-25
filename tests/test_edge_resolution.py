@@ -7,6 +7,10 @@ VAMP's 1/32 rad), so no checker validates an edge by its waypoints alone.
 
 from __future__ import annotations
 
+import pytest
+
+pytestmark = pytest.mark.requires_mcvamp  # loads McVAMP problem sets from the mcvamp submodule
+
 import jax
 import jax.numpy as jnp
 import numpy as np

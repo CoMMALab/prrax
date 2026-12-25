@@ -13,6 +13,10 @@
 
 from __future__ import annotations
 
+import pytest
+
+pytestmark = pytest.mark.requires_mcvamp  # loads McVAMP problem sets from the mcvamp submodule
+
 import numpy as np
 import jax.numpy as jnp
 
