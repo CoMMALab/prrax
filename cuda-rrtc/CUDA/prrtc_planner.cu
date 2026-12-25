@@ -45,6 +45,7 @@ namespace ffi = xla::ffi;
 #define PRRTC_BLOCK_THREADS_MAX 128
 // Max constrained waypoints per edge (granularity); every one needs a thread (W <= blockDim.x).
 #define PRRAX_W_MAX PRRTC_BLOCK_THREADS_MAX
+static_assert(PRRAX_W_MAX <= PRRAX_CONS_W_MAX, "constrained_extend's per-waypoint buffer is smaller than PRRAX_W_MAX");
 // Gap sweeps also subdivide by tip motion (m per check): a joint step under 1 / PRRAX_RESOLUTION
 // rad had no interior check yet can move the tip several mm, so shortcuts grazed thin walls.
 // 2 mm matches the dense validity check the benchmarks score against (unified_scorer MAX_EE_STEP_M).

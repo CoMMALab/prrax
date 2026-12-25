@@ -64,6 +64,10 @@
 #ifndef CONFIG_DIM_MAX
 #define CONFIG_DIM_MAX 16
 #endif
+// Most waypoints of one constrained edge (prrtc_planner.cu: PRRAX_W_MAX = threads per block).
+#ifndef PRRAX_CONS_W_MAX
+#define PRRAX_CONS_W_MAX 128
+#endif
 
 namespace prrax_cons {
 
@@ -314,7 +318,7 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
 
     // cpRRTC: joint projection of the lerp to q_steer with smoothing, prefix-frozen by prog.
     __shared__ int prog_sh;
-    __shared__ int valid_sh[64];
+    __shared__ int valid_sh[PRRAX_CONS_W_MAX];   // one per waypoint (W <= PRRAX_W_MAX, checked in prrtc_planner.cu)
     if (lead)
         for (int k = 0; k < dim; ++k)
             mine[k] = q_from[k] + (static_cast<float>(tid + 1) / W) * dist * v[k];
