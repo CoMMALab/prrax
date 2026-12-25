@@ -97,7 +97,11 @@ _targets: dict[str, tuple[str, ...]] = {}
 def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -> tuple[str, ...]:
     """The build ``(planner, fk, tsr, cc, simplify, fast)`` for a context's robot and sphere
     model with constraint frames ``ee_joints`` (built on first use)."""
-    fast_key = (ee_joints, edge, collision_context.get("resolution"))
+    # The per-context memo is keyed by the model's arrays (by identity) too: a context whose
+    # tables are replaced in place must not reuse the old build.
+    model = tuple(id(collision_context.get(k)) for k in
+                  ("robot", *_grim_build.ROBOT_KEYS, *_grim_build.OPTIONAL_ROBOT_KEYS, "proof_bounds"))
+    fast_key = (ee_joints, edge, collision_context.get("resolution"), model)
     cached = collision_context.get("_prrax_targets_cache")
     if cached is not None and fast_key in cached:
         return cached[fast_key]
@@ -106,7 +110,10 @@ def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -
         h.update(np.ascontiguousarray(collision_context[k]).tobytes())
     for k in _grim_build.OPTIONAL_ROBOT_KEYS:
         if k in collision_context:
+            h.update(k.encode())
             h.update(np.ascontiguousarray(collision_context[k]).tobytes())
+    pb = collision_context.get("proof_bounds")
+    h.update(b"none" if pb is None else np.ascontiguousarray(pb, np.float32).tobytes())
     key = h.hexdigest()
     if key not in _targets:
         _targets[key] = _grim_build.planner_targets(collision_context, ee_joints, edge=edge)
@@ -228,40 +235,39 @@ def _tsr_call(name: str, shape: tuple[int, int]):
 
 
 @lru_cache(maxsize=256)
-def _fast_planner_call(name: str, batch: int, dim: int, max_nodes: int, jit: bool, max_path: int, **attrs):
+def _compact_call(name: str, batch: int, dim: int, max_nodes: int, jit: bool, max_path: int, **attrs):
     out_shape = jax.ShapeDtypeStruct((batch, 16 + max_path * dim), jnp.float32)
     attrs = {k: (np.float32(v) if isinstance(v, float) else np.int32(v)) for k, v in attrs.items()}
 
     def call(inputs):
         return jax.ffi.ffi_call(name, out_shape)(
             inputs, max_nodes=np.int32(max_nodes), max_path=np.int32(max_path),
-            batch=np.int32(batch), dim=np.int32(dim), **attrs,
-        )
+            batch=np.int32(batch), dim=np.int32(dim), **attrs)
 
     return jax.jit(call) if jit else call
 
 
-_PAD_ARRAYS = tuple(np.asarray(p, np.float32).reshape(1, -1) for p in _PAD)
-_FLT_MAX_1 = np.array([np.finfo(np.float32).max], np.float32)
+# Sampling sequences: pRRTC's Halton (each block a shuffled assignment of prime bases to the
+# dimensions) or Cranley-Patterson-shifted Halton (shared bases, a hashed shift per block).
+_SAMPLERS = {"halton": 0, "halton_cp": 1}
 
-
-def _pack_single_world(ctx):
-    """Fast batch=1 world packing without np.tile."""
-    parts = []
-    counts = np.empty(4, np.float32)
-    mws = []
-    for w, (key, width) in enumerate(_WORLD):
-        a = ctx.get(key)
-        if a is None or a.size == 0:
-            parts.append(_PAD_ARRAYS[w].ravel())
-            counts[w] = 0.0
-            mws.append(1)
-        else:
-            arr = np.asarray(a, np.float32).reshape(-1, width)
-            parts.append(arr.ravel())
-            counts[w] = float(arr.shape[0])
-            mws.append(arr.shape[0])
-    return parts, counts, mws
+def _for_bounds(ctx, lo, hi):
+    """The context to plan with for sampling bounds [lo, hi]: itself while they lie inside the
+    joint bounds its pair proofs hold for, else a copy with the unpruned pair tables (the
+    planner build refuses pruned tables outside them)."""
+    pb = ctx.get("proof_bounds")
+    if pb is None or (np.all(lo >= pb[0] - 1e-5) and np.all(hi <= pb[1] + 1e-5)):
+        return ctx
+    import warnings
+    warnings.warn("sampling bounds leave the robot's joint limits: planning without the joint-limit "
+                  "self-collision proofs (pass min_vals / max_vals within the limits to keep them)")
+    # A fresh view each call (the world is per call); the unpruned tables' build memo is shared
+    # with every context of this model (it is keyed by the tables themselves).
+    alt = {k: v for k, v in ctx.items() if k != "_prrax_targets_cache"}
+    alt.update(ctx["unpruned_self_pairs"])
+    alt["proof_bounds"] = alt["unpruned_self_pairs"] = None
+    alt["_prrax_targets_cache"] = ctx["unpruned_self_pairs"].setdefault("_targets_memo", {})
+    return alt
 
 
 @lru_cache(maxsize=256)
@@ -348,8 +354,9 @@ def _solve(
     start_configs, goal_configs, contexts, *, max_iterations, step_size, num_new_samples,
     granularity, max_nodes, balance_mode, tree_ratio, dynamic_domain, dd_alpha, dd_radius,
     dd_min_radius, min_vals, max_vals, jit_trace, collision_checker, collision_margin,
-    constraints, projection, return_trees=False, max_path_points=128, ao_passes=0,
-    cost_bound=None, shortcut_rounds=0, warps_per_problem=1, edge_tier=("thread", 1),
+    constraints, projection, return_trees=False, max_path_points=8192, ao_passes=0,
+    cost_bound=None, shortcut_rounds=0, warps_per_problem=1, edge_tier=("thread", 1), backend="jax",
+    sampler="halton",
 ) -> list[PRRTCResult]:
     collision_mode = _resolve_collision_mode(collision_checker)
     if any(c is None for c in contexts):
@@ -365,97 +372,14 @@ def _solve(
         raise ValueError(f"projection.mode must be one of {sorted(_PROJ_MODES)}")
     ee = tuple(sorted({c.ee_joint for cons in constraints for c in cons}))
     hm = _heightmap_block(contexts)
-    use_fast_ffi = (
-        not any(constraints)
-        and hm is None
-        and collision_mode in (0, 2, 3)
-        and cost_bound is None
-        and int(ao_passes) == 0
-        and int(shortcut_rounds) == 0
-        and not return_trees
-    )
-
-    if use_fast_ffi:
-        names = {_planner_targets(c, ee, None) for c in contexts}
-        if len(names) != 1:
-            raise ValueError("every problem in a batch must share one robot and sphere model")
-        names = names.pop()
-        start_configs = np.asarray(start_configs, np.float32)
-        goal_configs = np.asarray(goal_configs, np.float32)
-        batch, dim = start_configs.shape
-        n_act = int(contexts[0]["robot"].joints.num_actuated_joints)
-        if dim != n_act or goal_configs.shape[-1] != n_act:
-            raise ValueError(f"configurations must have the robot's {n_act} actuated joints, got {dim}")
-        min_vals = np.asarray(-np.pi * np.ones(dim) if min_vals is None else min_vals, np.float32)
-        max_vals = np.asarray(np.pi * np.ones(dim) if max_vals is None else max_vals, np.float32)
-
-        if batch == 1:
-            wparts, counts, mws = _pack_single_world(contexts[0])
-            inp = np.ascontiguousarray(np.concatenate((
-                start_configs.ravel(), goal_configs.ravel(), min_vals.ravel(), max_vals.ravel(),
-                *wparts, counts, _FLT_MAX_1,
-            )), dtype=np.float32)
-            direct = _grim_build.direct_fast_fn(names[5])
-            if direct is not None:
-                out_len = 16 + int(max_path_points) * dim
-                out_1d = np.empty(out_len, dtype=np.float32)
-                rc = direct(
-                    inp.ctypes.data, int(inp.size),
-                    out_1d.ctypes.data, out_len,
-                    int(max_iterations), float(step_size), int(num_new_samples),
-                    int(balance_mode), float(tree_ratio), int(bool(dynamic_domain)),
-                    float(dd_alpha), float(dd_radius), float(dd_min_radius),
-                    int(max_nodes), int(max_path_points), int(dim), int(goal_configs.shape[1]),
-                    int(mws[0]), int(mws[1]), int(mws[2]), int(mws[3]),
-                )
-                if rc != 0:
-                    raise RuntimeError(f"prrax_plan_fast_direct failed with code {rc}")
-                out = out_1d.reshape(1, out_len)
-            else:
-                fcall = _fast_planner_call(
-                    names[5], batch, dim, int(max_nodes), bool(jit_trace), int(max_path_points),
-                    max_iterations=int(max_iterations), step_size=float(step_size),
-                    num_new_samples=int(num_new_samples), balance_mode=int(balance_mode),
-                    tree_ratio=float(tree_ratio), dynamic_domain=int(bool(dynamic_domain)),
-                    dd_alpha=float(dd_alpha), dd_radius=float(dd_radius), dd_min_radius=float(dd_min_radius),
-                    num_goals=int(goal_configs.shape[1]), mw0=mws[0], mw1=mws[1], mw2=mws[2], mw3=mws[3],
-                )
-                out = np.asarray(fcall(inp))
-        else:
-            worlds = _pack_worlds(contexts)
-            mws = [w.shape[1] for w in worlds[:4]]
-            best = np.full(batch, np.finfo(np.float32).max, np.float32)
-            inp = np.concatenate([a.astype(np.float32, copy=False).ravel() for a in (
-                start_configs, goal_configs, min_vals, max_vals, *worlds, best)])
-            fcall = _fast_planner_call(
-                names[5], batch, dim, int(max_nodes), bool(jit_trace), int(max_path_points),
-                max_iterations=int(max_iterations), step_size=float(step_size),
-                num_new_samples=int(num_new_samples), balance_mode=int(balance_mode),
-                tree_ratio=float(tree_ratio), dynamic_domain=int(bool(dynamic_domain)),
-                dd_alpha=float(dd_alpha), dd_radius=float(dd_radius), dd_min_radius=float(dd_min_radius),
-                num_goals=int(goal_configs.shape[1]), mw0=mws[0], mw1=mws[1], mw2=mws[2], mw3=mws[3],
-            )
-            out = np.asarray(fcall(inp))
-        results = []
-        overflow = False
-        for i in range(batch):
-            row = out[i]
-            size_a, size_b = int(row[0]), int(row[1])
-            iters_i = int(row[2])
-            solved = bool(int(row[3]) == 1)
-            ktime = float(row[4])
-            plen = int(row[5])
-            if solved and plen < 0:
-                overflow = True
-                break
-            path = row[16:16 + plen * dim].reshape(plen, dim).copy() if (solved and plen > 0) else None
-            cost = float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1))) if path is not None else float("inf")
-            results.append(PRRTCResult(
-                solved=solved, path=path, tree_a_size=size_a, tree_b_size=size_b,
-                iterations=iters_i, cost=cost, kernel_time_ms=ktime,
-            ))
-        if not overflow:
-            return results
+    if sampler not in _SAMPLERS:
+        raise ValueError(f"sampler must be one of {sorted(_SAMPLERS)}, got {sampler!r}")
+    if backend not in ("jax", "c"):
+        raise ValueError(f"backend must be 'jax' or 'c', got {backend!r}")
+    dim0 = np.shape(start_configs)[-1]
+    lo0 = np.asarray(-np.pi * np.ones(dim0) if min_vals is None else min_vals, np.float32)
+    hi0 = np.asarray(np.pi * np.ones(dim0) if max_vals is None else max_vals, np.float32)
+    contexts = [_for_bounds(c, lo0, hi0) for c in contexts]
 
     worlds = _pack_worlds(contexts)
     if hm is not None and collision_mode == 4:
@@ -481,29 +405,58 @@ def _solve(
     max_vals = np.asarray(np.pi * np.ones(dim) if max_vals is None else max_vals, np.float32)
     packed = np.stack([_pack_constraints(list(c), ee, projection) for c in constraints])
     wps = int(max_nodes) * (int(granularity) - 1) * dim if any(constraints) else 1
-    fast_path = int(not any(constraints) and hm is None and collision_mode in (0, 2, 3)
-                    and cost_bound is None and int(ao_passes) == 0)
-    call = _planner_call(
-        names[0], batch, dim, int(max_nodes), bool(jit_trace), wps, int(max_path_points),
+    settings = dict(
         max_iterations=int(max_iterations), step_size=float(step_size),
         num_new_samples=int(num_new_samples), balance_mode=int(balance_mode),
         tree_ratio=float(tree_ratio), dynamic_domain=int(bool(dynamic_domain)),
         dd_alpha=float(dd_alpha), dd_radius=float(dd_radius), dd_min_radius=float(dd_min_radius),
         granularity=int(granularity), collision_mode=collision_mode,
         collision_margin=float(collision_margin), shortcut_rounds=int(shortcut_rounds),
-        warps_per_problem=int(warps_per_problem),
         num_goals=int(goal_configs.shape[1]), mw0=worlds[0].shape[1], mw1=worlds[1].shape[1],
-        mw2=worlds[2].shape[1], mw3=worlds[3].shape[1], heightmap=int(hm is not None),
-        fast_path=fast_path,
+        mw2=worlds[2].shape[1], mw3=worlds[3].shape[1],
+        warps_per_problem=int(warps_per_problem), heightmap=int(hm is not None),
+        sampler=_SAMPLERS[sampler],
     )
+
+    def pack_inputs(best):
+        return np.ascontiguousarray(np.concatenate([a.astype(np.float32, copy=False).ravel() for a in (
+            start_configs, goal_configs, min_vals, max_vals, *worlds, packed, best,
+            *(() if hm is None else (hm,)))]))
+
+    # Without trees or AO-x passes: one compact output ([batch, 16 + max_path * dim]) from the
+    # same launcher, through JAX or the C entry. A path that overflows it replans with trees.
+    if not return_trees and int(ao_passes) == 0:
+        best = np.full(batch, np.finfo(np.float32).max if cost_bound is None else cost_bound, np.float32)
+        inp = pack_inputs(best)
+        if backend == "c":
+            out = _grim_build.plan_direct(names[0], inp, batch, dim, int(max_nodes), int(max_path_points),
+                                          int(any(constraints)), settings)
+        else:
+            out = np.asarray(_compact_call(names[5], batch, dim, int(max_nodes), bool(jit_trace),
+                                           int(max_path_points), constrained=int(any(constraints)),
+                                           **settings)(inp))
+        results = []
+        for i in range(batch):
+            row = out[i]
+            solved, plen = int(row[3]) == 1, int(row[5])
+            if solved and plen < 0:
+                break
+            path = row[16:16 + plen * dim].reshape(plen, dim).copy() if solved else None
+            results.append(PRRTCResult(
+                solved=solved, path=path, tree_a_size=int(row[0]), tree_b_size=int(row[1]),
+                iterations=int(row[2]), kernel_time_ms=float(row[4]),
+                cost=float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1))) if solved else float("inf")))
+        else:
+            return results
+
+    call = _planner_call(names[0], batch, dim, int(max_nodes), bool(jit_trace), wps,
+                         int(max_path_points), **settings)
     # AO-x (MR. POP / pAORRTC): pass 0 finds any path; each further pass replans from scratch
     # for a path cheaper than the best so far (informed sampling, cost-bounded trees). A
     # problem that is unsolved, or not improved in a pass, keeps its best result.
     def run(best):
         # One host->device copy: every input in one float32 buffer (layout: PrrtcPlannerImpl).
-        raw = call(np.concatenate([a.astype(np.float32, copy=False).ravel() for a in (
-            start_configs, goal_configs, min_vals, max_vals, *worlds, packed, best,
-            *(() if hm is None else (hm,)))]))
+        raw = call(pack_inputs(best))
         # Only the small outputs and the traced path leave the device (trees on request), in one
         # transfer for small batches (whole path buffers), per problem for large ones.
         small = (raw[4], raw[6], raw[7], raw[8], raw[9], raw[13])
@@ -575,10 +528,10 @@ def prrtc_plan(
     start_config: Float[Array, "*batch dim"],
     goal_configs: Float[Array, "num_goals dim"],
     max_iterations: int = 1_000_000,
-    step_size: float = 1.0,
-    num_new_samples: int = 96,
+    step_size: float = 0.5,
+    num_new_samples: int = 128,
     granularity: int = 16,
-    max_nodes: int = 8_192,
+    max_nodes: int = 1_000_000,
     balance_mode: int = 1,
     tree_ratio: float = 0.5,
     dynamic_domain: bool = True,
@@ -588,7 +541,7 @@ def prrtc_plan(
     min_vals: Optional[Float[Array, "dim"]] = None,
     max_vals: Optional[Float[Array, "dim"]] = None,
     collision_context: Optional[dict] = None,
-    jit_trace: bool = True,
+    jit_trace: bool = False,
     collision_checker: str = "binary_coarse",
     collision_margin: float = 0.02,
     constraints: Sequence[TSRConstraint] = (),
@@ -598,6 +551,9 @@ def prrtc_plan(
     shortcut_rounds: int = 0,
     warps_per_problem: int = 2,
     edge_tier: tuple = ("thread", 1),
+    max_path_points: int = 8192,
+    backend: str = "jax",
+    sampler: str = "halton",
 ) -> PRRTCResult:
     """
     Plan a path using the parallel RRTC (pRRTC) algorithm.
@@ -644,6 +600,15 @@ def prrtc_plan(
         ao_passes: AO-x optimizing passes after the first solution (MR. POP / pAORRTC): each
             replans for a path cheaper than the best so far. ``kernel_time_ms`` and
             ``iterations`` then sum over the passes.
+        max_path_points: Waypoints of the on-GPU path buffer; a longer path is traced from the
+            trees on the host.
+        backend: ``"jax"`` (an XLA FFI call) or ``"c"`` (the planner's C entry point,
+            ``prrax_plan_direct``: no JAX dispatch, for benchmarks and latency-bound callers).
+            Both run the same launcher; ``"c"`` returns no trees (``return_trees`` and
+            ``ao_passes`` go through JAX).
+        sampler: ``"halton"`` (pRRTC's: each block assigns the prime bases to the dimensions in
+            its own shuffled order) or ``"halton_cp"`` (every block the same bases, shifted mod 1
+            by a per-block hash; on the MBM Panda set it needs fewer iterations per solve).
 
     Returns:
         PRRTCResult (path from start root to a goal root when solved).
@@ -662,6 +627,7 @@ def prrtc_plan(
         constraints=[list(constraints)], projection=projection, return_trees=return_trees,
         ao_passes=ao_passes,
         shortcut_rounds=shortcut_rounds, warps_per_problem=warps_per_problem, edge_tier=edge_tier,
+        max_path_points=max_path_points, backend=backend, sampler=sampler,
     )[0]
 
 
@@ -693,6 +659,9 @@ def prrtc_plan_batch(
     shortcut_rounds: int = 0,
     warps_per_problem: int = 2,
     edge_tier: tuple = ("thread", 1),
+    max_path_points: int = 8192,
+    backend: str = "jax",
+    sampler: str = "halton",
 ) -> list[PRRTCResult]:
     """
     Plan paths for a batch of independent start/goal pairs in parallel on the GPU.
@@ -733,6 +702,7 @@ def prrtc_plan_batch(
         ao_passes=ao_passes,
         cost_bound=cost_bound,
         shortcut_rounds=shortcut_rounds, warps_per_problem=warps_per_problem, edge_tier=edge_tier,
+        max_path_points=max_path_points, backend=backend, sampler=sampler,
     )
 
 

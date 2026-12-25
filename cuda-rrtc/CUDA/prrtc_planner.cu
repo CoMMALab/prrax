@@ -16,7 +16,13 @@
 #include "prrtc_helpers.cuh"
 #include "robot.cuh"          // GRiM: grim::robot::frame_poses (cricket2-traced FK)
 #include "collision.cuh"      // GRiM: sphere/capsule/box/halfspace distances
+#include <memory>
+#include <unordered_map>
+#include <vector>
 #include "prrax_gen.cuh"      // prrax: baked sphere model (see jax/_grim_build.py)
+#if !defined(PRRAX_GEN_VERSION) || PRRAX_GEN_VERSION < 2
+#error "prrax_gen.cuh comes from an older prrax_header(): regenerate it from the collision context"
+#endif
 #include "prrtc_constraint.cuh" // TSR constraints, projection, constrained extend
 #include <float.h>
 #include <algorithm>
@@ -50,6 +56,14 @@ namespace ffi = xla::ffi;
 // the per-warp minima through shared memory. Strict <, so ties keep the lower thread's entry.
 // Collective (every thread of the block, full warps).
 __device__ __forceinline__ void prrax_block_argmin(float& v, int& i) {
+    if (blockDim.x == 32) {   // one warp: shuffles only
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            const int   oi = __shfl_xor_sync(0xffffffffu, i, off);
+            if (ov < v || (ov == v && oi < i)) { v = ov; i = oi; }
+        }
+        return;
+    }
     __shared__ float wv[PRRTC_BLOCK_THREADS_MAX / 32];
     __shared__ int   wi[PRRTC_BLOCK_THREADS_MAX / 32];
     for (int off = 16; off > 0; off >>= 1) {
@@ -106,37 +120,34 @@ __device__ __forceinline__ void prrtc_radius_grow_atomic(
 }
 
 
-// ---- CUDA-event kernel timer (cross-implementation benchmark): times only prrax_plan_fast_kernel ----
-static cudaEvent_t g_prrax_ev0 = nullptr, g_prrax_ev1 = nullptr;
+// ---- CUDA-event timer of the planning launch (cross-implementation benchmark) ----
+// Per host thread and device: concurrent callers and multi-GPU processes each time their own launch.
+struct PrraxEvTimer { int dev = -1; cudaEvent_t ev0 = nullptr, ev1 = nullptr; bool recorded = false; };
+inline thread_local PrraxEvTimer prrax_ev_timer;
 static inline void prrax_ev_begin(cudaStream_t st) {
-    if (!g_prrax_ev0) { cudaEventCreate(&g_prrax_ev0); cudaEventCreate(&g_prrax_ev1); }
-    cudaEventRecord(g_prrax_ev0, st);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    PrraxEvTimer& t = prrax_ev_timer;
+    if (t.dev != dev) {
+        if (t.ev0) { cudaEventDestroy(t.ev0); cudaEventDestroy(t.ev1); }   // created on the old device
+        cudaEventCreate(&t.ev0); cudaEventCreate(&t.ev1);
+        t.dev = dev;
+    }
+    cudaEventRecord(t.ev0, st);
 }
-static inline void prrax_ev_end(cudaStream_t st) { cudaEventRecord(g_prrax_ev1, st); }
+static inline void prrax_ev_end(cudaStream_t st) { cudaEventRecord(prrax_ev_timer.ev1, st); prrax_ev_timer.recorded = true; }
+// Milliseconds of the calling thread's last planning launch (-1: none yet).
 extern "C" __attribute__((visibility("default"))) float prrax_last_kernel_event_ms() {
-    if (!g_prrax_ev1) return -1.f;
-    cudaEventSynchronize(g_prrax_ev1);
-    float ms = -1.f; cudaEventElapsedTime(&ms, g_prrax_ev0, g_prrax_ev1); return ms;
+    PrraxEvTimer& t = prrax_ev_timer;
+    if (!t.recorded) return -1.f;
+    cudaEventSynchronize(t.ev1);
+    float ms = -1.f; cudaEventElapsedTime(&ms, t.ev0, t.ev1); return ms;
 }
-#ifdef PRRAX_STATS
-static unsigned long long* g_prrax_d_stats = nullptr;
-static inline unsigned long long* prrax_stats_prepare(cudaStream_t st) {
-    if (!g_prrax_d_stats) cudaMalloc(&g_prrax_d_stats, 14 * sizeof(unsigned long long));
-    cudaMemsetAsync(g_prrax_d_stats, 0, 14 * sizeof(unsigned long long), st);
-    return g_prrax_d_stats;
-}
-extern "C" __attribute__((visibility("default"))) int prrax_get_last_stats(unsigned long long* out) {
-    if (!g_prrax_d_stats || !out) return 0;
-    cudaDeviceSynchronize();
-    cudaMemcpy(out, g_prrax_d_stats, 14 * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
-    return 1;
-}
-#else
+// Per-phase planner counters are not collected (kept so benchmark loaders resolve the symbol).
 extern "C" __attribute__((visibility("default"))) int prrax_get_last_stats(unsigned long long* out) {
     (void)out;
     return 0;
 }
-#endif
 __device__ __forceinline__ unsigned long long globaltimer_ns() {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -201,45 +212,15 @@ __device__ __forceinline__ float halton_next(int& state) {
     return result;
 }
 
-__device__ __constant__ int kPrimes32[32] = {
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53,
-    59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131
+// Halton bases: the odd primes from 3, one per configuration dimension (pRRTC's 16 for
+// CONFIG_DIM_MAX = 16; never reused across dimensions, which would correlate them).
+static_assert(CONFIG_DIM_MAX <= 64, "kHaltonPrimes has 64 bases");
+__device__ __constant__ int kHaltonPrimes[64] = {
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59,
+    61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137,
+    139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227,
+    229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313
 };
-__device__ __constant__ float kInvPrimes32[32] = {
-    1.f/2.f, 1.f/3.f, 1.f/5.f, 1.f/7.f, 1.f/11.f, 1.f/13.f, 1.f/17.f, 1.f/19.f,
-    1.f/23.f, 1.f/29.f, 1.f/31.f, 1.f/37.f, 1.f/41.f, 1.f/43.f, 1.f/47.f, 1.f/53.f,
-    1.f/59.f, 1.f/61.f, 1.f/67.f, 1.f/71.f, 1.f/73.f, 1.f/79.f, 1.f/83.f, 1.f/89.f,
-    1.f/97.f, 1.f/101.f, 1.f/103.f, 1.f/107.f, 1.f/109.f, 1.f/113.f, 1.f/127.f, 1.f/131.f
-};
-
-__device__ __forceinline__ float halton_fast(int dim_idx, int& state) {
-    const int n0 = state++;
-    if (dim_idx == 0) {
-        return static_cast<float>(__brev(static_cast<unsigned int>(n0))) * 2.3283064365386963e-10f;
-    }
-    const int base = kPrimes32[dim_idx & 31];
-    const float inv_b = kInvPrimes32[dim_idx & 31];
-    float fraction = 1.0f;
-    float result = 0.0f;
-    int n = n0;
-    while (n > 0) {
-        fraction *= inv_b;
-        const int q = n / base;
-        result += fraction * static_cast<float>(n - q * base);
-        n = q;
-    }
-    return result;
-}
-
-__device__ __forceinline__ float cp_shift_hash(unsigned int bid, unsigned int dim, unsigned int seed) {
-    unsigned int h = bid * 0x9e3779b9u ^ dim * 0x85ebca6bu ^ seed * 0xc2b2ae35u;
-    h ^= h >> 16; h *= 0x85ebca6bu;
-    h ^= h >> 13; h *= 0xc2b2ae35u;
-    h ^= h >> 16;
-    return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
-}
-
-static unsigned int g_prrax_call_counter = 0;
 
 __device__ __forceinline__ float halton_next_runtime(int base, int& state) {
     float fraction = 1.0f;
@@ -609,37 +590,24 @@ __device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mas
 
 // Warp-cooperative tip-to-root coarse->fine binary collision check (1 thread per waypoint).
 // All lanes in `lane_mask` enter together; returns 0 (free), 1 (env hit), 2 (self hit), 3 (aborted).
-__device__ __noinline__ int prrtc_fkcc_warp(
+// SMEM_X: the frames go to this lane's column of a shared [12 * (n_fused_frames + 1)][32] buffer
+// (X_smem_lane), else to local memory. Compile-time, so the frame indexing folds.
+template <bool SMEM_X>
+__device__ __noinline__ int prrtc_fkcc_warp_t(
     const float* __restrict__ cfg,
     const FastWorld& fw,
     unsigned lane_mask,
-    float* __restrict__ X_smem_lane = nullptr
-#ifdef PRRAX_STATS
-    , unsigned long long* c_fk = nullptr, unsigned long long* c_env = nullptr, unsigned long long* c_self = nullptr
-#endif
-) {
+    float* __restrict__ X_smem_lane = nullptr) {
     if (!fw.enabled) return 0;
-#ifdef PRRAX_STATS
-    const int is_l0 = ((threadIdx.x & 31) == 0);
-    unsigned long long t0 = is_l0 ? (unsigned long long)clock64() : 0ull;
-#endif
-    constexpr bool USE_SMEM_X = (prrax::n_fused_frames <= 16);
-    float X_loc[USE_SMEM_X ? 1 : (12 * (prrax::n_fused_frames + 1))];
-    float* X = USE_SMEM_X ? X_smem_lane : X_loc;
-    constexpr int X_STRIDE = USE_SMEM_X ? 32 : 1;
+    float X_loc[SMEM_X ? 1 : 12 * (prrax::n_fused_frames + 1)];
+    float* X = SMEM_X ? X_smem_lane : X_loc;
+    constexpr int X_STRIDE = SMEM_X ? 32 : 1;
     prrax::fused_frames(cfg, X, X_STRIDE);
-#ifdef PRRAX_STATS
-    unsigned long long t1 = is_l0 ? (unsigned long long)clock64() : 0ull;
-    if (is_l0 && c_fk) *c_fk += (t1 - t0);
-#endif
     if (fw.solved && warp_solved(fw.solved, lane_mask)) return 3;
 
     if constexpr (prrax::coarse_enabled) {
         for (int k = prrax::n_coarse - 1; k >= 0; --k) {
             if (((k & 1) == 0) && k < prrax::n_coarse - 1 && fw.solved && warp_solved(fw.solved, lane_mask)) {
-#ifdef PRRAX_STATS
-                if (is_l0 && c_env) *c_env += ((unsigned long long)clock64() - t1);
-#endif
                 return 3;
             }
             if (!prrax::kCoarseWorld[k]) continue;
@@ -775,22 +743,12 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                     }
                 }
                 if (__any_sync(lane_mask, hit)) {
-#ifdef PRRAX_STATS
-                    if (is_l0) *c_env += ((unsigned long long)clock64() - t1);
-#endif
                     return 1;
                 }
             }
         }
-#ifdef PRRAX_STATS
-        unsigned long long t2 = is_l0 ? (unsigned long long)clock64() : 0ull;
-        if (is_l0) *c_env += (t2 - t1);
-#endif
         for (int p = prrax::n_coarse_self_pairs - 1; p >= 0; --p) {
             if (((p & 3) == 0) && fw.solved && warp_solved(fw.solved, lane_mask)) {
-#ifdef PRRAX_STATS
-                if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
-#endif
                 return 3;
             }
             bool near;
@@ -831,33 +789,10 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                     }
                 }
                 if (__any_sync(lane_mask, hit)) {
-#ifdef PRRAX_STATS
-                    if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
-#endif
                     return 2;
                 }
             }
         }
-        if constexpr (prrax::n_ungated_self_pairs > 0) {
-            for (int q = 0; q < prrax::n_ungated_self_pairs; ++q) {
-                const int i = prrax::kUngatedSelfPairs[q * 2 + 0];
-                const int j = prrax::kUngatedSelfPairs[q * 2 + 1];
-                float pi[3], pj[3];
-                prrax::fused_centre(X, i, pi, X_STRIDE);
-                prrax::fused_centre(X, j, pj, X_STRIDE);
-                const float ex = pi[0] - pj[0], ey = pi[1] - pj[1], ez = pi[2] - pj[2];
-                const float rs = prrax::kSphereRadius[i] + prrax::kSphereRadius[j];
-                if (__any_sync(lane_mask, ex * ex + ey * ey + ez * ez <= rs * rs)) {
-#ifdef PRRAX_STATS
-                    if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
-#endif
-                    return 2;
-                }
-            }
-        }
-#ifdef PRRAX_STATS
-        if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
-#endif
         return 0;
     } else {
         for (int rs = prrax::n_spheres - 1; rs >= 0; --rs) {
@@ -868,16 +803,9 @@ __device__ __noinline__ int prrtc_fkcc_warp(
                 hit = fw_sphere_vs_all(fw, wp[0], wp[1], wp[2], prrax::kSphereRadius[rs]);
             }
             if (__any_sync(lane_mask, hit)) {
-#ifdef PRRAX_STATS
-                if (is_l0) *c_env += ((unsigned long long)clock64() - t1);
-#endif
                 return 1;
             }
         }
-#ifdef PRRAX_STATS
-        unsigned long long t2 = is_l0 ? (unsigned long long)clock64() : 0ull;
-        if (is_l0) *c_env += (t2 - t1);
-#endif
         for (int k = prrax::n_self_pairs - 1; k >= 0; --k) {
             const int i = prrax::kSelfPairs[2 * k], j = prrax::kSelfPairs[2 * k + 1];
             float a[3], b[3];
@@ -886,18 +814,85 @@ __device__ __noinline__ int prrtc_fkcc_warp(
             const float ex = a[0] - b[0], ey = a[1] - b[1], ez = a[2] - b[2];
             const float rs = prrax::kSphereRadius[i] + prrax::kSphereRadius[j];
             if (__any_sync(lane_mask, ex * ex + ey * ey + ez * ez <= rs * rs)) {
-#ifdef PRRAX_STATS
-                if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
-#endif
                 return 2;
             }
         }
-#ifdef PRRAX_STATS
-        if (is_l0) *c_self += ((unsigned long long)clock64() - t2);
-#endif
         return 0;
     }
 }
+
+
+// prrtc_fkcc_warp_t on X_smem_lane when given (and the frames fit it), else on local memory.
+__device__ __forceinline__ int prrtc_fkcc_warp(const float* __restrict__ cfg, const FastWorld& fw, unsigned lane_mask,
+                                               float* __restrict__ X_smem_lane = nullptr) {
+    if constexpr (prrax::n_fused_frames <= 16)
+        if (X_smem_lane) return prrtc_fkcc_warp_t<true>(cfg, fw, lane_mask, X_smem_lane);
+    return prrtc_fkcc_warp_t<false>(cfg, fw, lane_mask, nullptr);
+}
+
+// A world in shared memory for the warp checker: obstacles up to the caps cached (capsules
+// precomputed), with suffix minima of their origin distances (a sound early stop: any order).
+struct FastWorldCache {
+    static constexpr int kSph = 32, kCap = 32, kBox = 32, kHs = 16;
+    float sph[kSph * 4], cap[kCap * 8], box[kBox * 15], hs[kHs * 6];
+    float dmin_sph[kSph], dmin_cap[kCap], dmin_box[kBox];
+};
+// Collective (every block thread). fw: the world view; the same on every thread.
+__device__ void fw_build(FastWorldCache& c, FastWorld& fw, const float* g_sph, int ns, const float* g_cap, int nc,
+                         const float* g_box, int nb, const float* g_hs, int nh, const int* solved) {
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const bool sph_sm = ns > 0 && ns <= c.kSph, cap_sm = nc > 0 && nc <= c.kCap;
+    const bool box_sm = nb > 0 && nb <= c.kBox, hs_sm = nh > 0 && nh <= c.kHs;
+    __syncthreads();   // the previous problem's checks are done with the cache
+    if (sph_sm) for (int i = tid; i < ns * 4; i += nt) c.sph[i] = g_sph[i];
+    if (box_sm) for (int i = tid; i < nb * 15; i += nt) c.box[i] = g_box[i];
+    if (hs_sm) for (int i = tid; i < nh * 6; i += nt) c.hs[i] = g_hs[i];
+    if (cap_sm) for (int i = tid; i < nc; i += nt) {
+        const float* q = &g_cap[i * 7];
+        float* dst = &c.cap[i * 8];
+        const float vx = q[3] - q[0], vy = q[4] - q[1], vz = q[5] - q[2];
+        const float len2 = vx * vx + vy * vy + vz * vz;
+        const float inv_l2 = (len2 > 1e-12f) ? (1.0f / len2) : 0.0f;
+        dst[0] = q[0]; dst[1] = q[1]; dst[2] = q[2];
+        dst[3] = vx; dst[4] = vy; dst[5] = vz; dst[6] = inv_l2; dst[7] = q[6];
+        const float t = fmaxf(0.0f, fminf(1.0f, -(q[0] * vx + q[1] * vy + q[2] * vz) * inv_l2));
+        const float cx = q[0] + t * vx, cy = q[1] + t * vy, cz = q[2] + t * vz;
+        c.dmin_cap[i] = fmaxf(0.0f, sqrtf(cx * cx + cy * cy + cz * cz) - q[6] - 1e-5f);
+    }
+    __syncthreads();
+    if (sph_sm) for (int i = tid; i < ns; i += nt) {
+        const float* o = &c.sph[i * 4];
+        c.dmin_sph[i] = fmaxf(0.0f, sqrtf(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]) - o[3] - 1e-5f);
+    }
+    if (box_sm) for (int i = tid; i < nb; i += nt) {
+        const float* b = &c.box[i * 15];
+        const float mq1 = fmaxf(fabsf(b[0] * b[3] + b[1] * b[4] + b[2] * b[5]) - b[12], 0.0f);
+        const float mq2 = fmaxf(fabsf(b[0] * b[6] + b[1] * b[7] + b[2] * b[8]) - b[13], 0.0f);
+        const float mq3 = fmaxf(fabsf(b[0] * b[9] + b[1] * b[10] + b[2] * b[11]) - b[14], 0.0f);
+        c.dmin_box[i] = fmaxf(0.0f, sqrtf(mq1 * mq1 + mq2 * mq2 + mq3 * mq3) - 1e-5f);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = ns - 2; sph_sm && i >= 0; --i) c.dmin_sph[i] = fminf(c.dmin_sph[i], c.dmin_sph[i + 1]);
+        for (int i = nc - 2; cap_sm && i >= 0; --i) c.dmin_cap[i] = fminf(c.dmin_cap[i], c.dmin_cap[i + 1]);
+        for (int i = nb - 2; box_sm && i >= 0; --i) c.dmin_box[i] = fminf(c.dmin_box[i], c.dmin_box[i + 1]);
+    }
+    __syncthreads();
+    fw.sph = sph_sm ? c.sph : g_sph;
+    fw.cap = cap_sm ? c.cap : g_cap;
+    fw.box = box_sm ? c.box : g_box;
+    fw.hs = hs_sm ? c.hs : g_hs;
+    fw.dmin_sph = sph_sm ? c.dmin_sph : nullptr;
+    fw.dmin_cap = cap_sm ? c.dmin_cap : nullptr;
+    fw.dmin_box = box_sm ? c.dmin_box : nullptr;
+    fw.ns = ns; fw.nc = nc; fw.nb = nb; fw.nh = nh;
+    fw.cap_precomp = cap_sm ? 1 : 0;
+    fw.use_masks = (ns <= 32 && nc <= 32 && nb <= 32 && nh <= 32) ? 1 : 0;
+    fw.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0)) ? 1 : 0;
+    fw.solved = solved;
+}
+// Shared FK scratch of the warp checker (warp 0; lane-strided), when the frames are few enough.
+#define PRRAX_FW_X_ROWS (prrax::n_fused_frames <= 16 ? 12 * (prrax::n_fused_frames + 1) : 1)
 
 // Binary signed-distance test of one world-frame robot sphere against all world obstacles.
 // Early-exits (returns true) on the first penetrating obstacle.
@@ -1002,18 +997,6 @@ __device__ __noinline__ bool prrtc_config_in_collision_binary_coarse(
         }
     }
 
-    if constexpr (prrax::n_ungated_self_pairs > 0) {
-        for (int q = first; q < prrax::n_ungated_self_pairs; q += stride) {
-            const int i = prrax::kUngatedSelfPairs[q * 2 + 0];
-            const int j = prrax::kUngatedSelfPairs[q * 2 + 1];
-            float pi[3], pj[3];
-            prrax::fused_centre(X, i, pi);
-            prrax::fused_centre(X, j, pj);
-            if (sphere_sphere_dist(pi[0], pi[1], pi[2], prrax::kSphereRadius[i],
-                                   pj[0], pj[1], pj[2], prrax::kSphereRadius[j]) <= 0.0f)
-                return true;
-        }
-    }
 
     return false;
 }
@@ -1046,17 +1029,6 @@ __device__ __noinline__ bool prrtc_fused_in_collision(const float* cfg, const Co
         prrax::fused_centre(X, j, b);
         if (sphere_sphere_dist(a[0], a[1], a[2], prrax::kSphereRadius[i],
                                b[0], b[1], b[2], prrax::kSphereRadius[j]) <= 0.0f) return true;
-    }
-    if constexpr (prrax::n_ungated_self_pairs > 0) {
-        for (int k = first; k < prrax::n_ungated_self_pairs; k += stride) {
-            if (check_aborted(ctx, k)) return true;
-            const int i = prrax::kUngatedSelfPairs[2 * k], j = prrax::kUngatedSelfPairs[2 * k + 1];
-            float a[3], b[3];
-            prrax::fused_centre(X, i, a);
-            prrax::fused_centre(X, j, b);
-            if (sphere_sphere_dist(a[0], a[1], a[2], prrax::kSphereRadius[i],
-                                   b[0], b[1], b[2], prrax::kSphereRadius[j]) <= 0.0f) return true;
-        }
     }
     return false;
 }
@@ -1338,16 +1310,29 @@ __device__ void plan_problem(
     float dd_alpha,
     float dd_radius,
     float dd_min_radius,
-    int dim,
+    int dim_arg,                              // = grim::robot::n_q (checked by prrax_plan_raw)
     int max_nodes,
     int granularity,
     const float* __restrict__ constraints,    // [PRRAX_CONS_SIZE]; n = 0 => unconstrained
     float* __restrict__ tree_a_cost,          // [max_nodes] cost-to-come (edge chord lengths)
     float* __restrict__ tree_b_cost,
     float best_cost,                          // AO-x: find a path cheaper than this; FLT_MAX = any path
-    int num_goals
+    int num_goals,
+    float* wp_sh,                             // shared [granularity * CONFIG_DIM_MAX]: an edge's waypoints
+    float* cc_group_T,                        // shared edge-check scratch (prrax_plan_smem_floats)
+    const FastWorld* fw = nullptr,            // set: unconstrained edges use the warp checker on it
+    float* fw_X = nullptr,                    // warp 0's FK scratch for it ([12 * (frames + 1)][32]; may alias
+                                              // cc_group_T: one edge check at a time), or nullptr
+    bool block_budget = false,                // the launch plans only this problem: each block counts its
+                                              // own max_iterations (no shared work counter to contend on)
+    int sampler = 0                           // 0: pRRTC's Halton (per-block shuffled prime bases);
+                                              // 1: Cranley-Patterson-shifted Halton (shared bases)
 ) {
     const int tid = threadIdx.x;
+    // Configurations have the robot's actuated joints: compile-time, so the per-dimension
+    // loops (nearest neighbour, interpolation) unroll.
+    constexpr int dim = grim::robot::n_q;
+    (void)dim_arg;
     __shared__ CollisionContext ctx_sh;
     if (tid == 0) {
         ctx_sh = ctx_in;
@@ -1365,7 +1350,7 @@ __device__ void plan_problem(
     // --- Shared memory ---
     // Per-block Halton state (like pRRTC's per-block HaltonState)
     __shared__ int halton_st[CONFIG_DIM_MAX];
-    __shared__ int prime_order[16];
+    __shared__ int prime_order[CONFIG_DIM_MAX];
     __shared__ unsigned rng_sh;           // xorshift: AO-x cost budget, PHS radius, goal pick
     __shared__ int vamp_tree_id;
 
@@ -1391,7 +1376,6 @@ __device__ void plan_problem(
     // Manifold constraints (prrtc_constraint.cuh): parameters, the projected waypoints of the
     // current edge, its start, and the connect target.
     __shared__ float cons_sh[PRRAX_CONS_SIZE];
-    __shared__ float wp_sh[PRRAX_W_MAX * CONFIG_DIM_MAX];
     __shared__ float near_sh[CONFIG_DIM_MAX];
     __shared__ float target_sh[CONFIG_DIM_MAX];
     __shared__ int   cflag_sh;
@@ -1402,7 +1386,6 @@ __device__ void plan_problem(
     for (int i = tid; i < PRRAX_CONS_SIZE; i += blockDim.x) cons_sh[i] = constraints[i];
 
     // Phase B cooperative-CC scratch: per-group shared FK transforms + shared edge endpoints.
-    __shared__ float cc_group_T[(PRRTC_BLOCK_THREADS_MAX / PRRTC_CC_LANES) * PRRAX_CC_X];
     __shared__ float cc_delta_sh[CONFIG_DIM_MAX];
     // Cooperative path is selected once: coarse model present, FK fits the shared buffer,
     // and the block is wide enough to form lane-groups. Uniform across the block.
@@ -1413,17 +1396,16 @@ __device__ void plan_problem(
     // Initialize per-block Halton with shuffled primes.
     // Block 0 uses canonical ordering; other blocks are shuffled.
     if (tid == 0) {
-        int primes[16] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59};
+        for (int d = 0; d < CONFIG_DIM_MAX; ++d) prime_order[d] = kHaltonPrimes[d];
         if (bid != 0) {
             // Fisher-Yates shuffle with a simple LCG seeded by block index
             unsigned int rng = bid * 1664525u + 1013904223u;
-            for (int i = 15; i > 0; --i) {
+            for (int i = CONFIG_DIM_MAX - 1; i > 0; --i) {
                 rng = rng * 1664525u + 1013904223u;
                 const int j = static_cast<int>(rng % static_cast<unsigned int>(i + 1));
-                const int tmp = primes[i]; primes[i] = primes[j]; primes[j] = tmp;
+                const int tmp = prime_order[i]; prime_order[i] = prime_order[j]; prime_order[j] = tmp;
             }
         }
-        for (int d = 0; d < 16; ++d) prime_order[d] = primes[d];
         for (int d = 0; d < CONFIG_DIM_MAX; ++d) {
             // pRRTC starts each dimension stream at its first Halton sample.
             halton_st[d] = 1 + (best_cost < FLT_MAX ? (__float_as_int(best_cost) & 0xffff) : 0);
@@ -1465,7 +1447,7 @@ __device__ void plan_problem(
     auto edge_in_collision = [&](const float* base, const float* delta) -> bool {
         // A solved problem needs no more checks: report the edge as blocked, so the block
         // falls through to its next stop check.
-        if (tid == 0) any_collision_sh = atomicAdd(solved_out, 0) != 0;
+        if (tid == 0) any_collision_sh = volatile_load(solved_out) != 0;
         __syncthreads();
         if (any_collision_sh) return true;
         int n_wp = W;
@@ -1502,7 +1484,22 @@ __device__ void plan_problem(
             }
         } else
 #endif
-        if (cc_coop) {
+        if (!constrained && fw != nullptr) {
+            // Warp checker: each warp takes 32 consecutive waypoints a round (a lane each), its
+            // lanes walking the coarse groups tip to root together and voting at each.
+            const int warp = tid >> 5, lane = tid & 31;
+            for (int k0 = 0; k0 < n_wp; k0 += blockDim.x) {
+                const int w0 = k0 + warp * 32, active = min(32, n_wp - w0);
+                int rc = 0;
+                if (active > 0 && lane < active) {
+                    const unsigned mask = active == 32 ? 0xffffffffu : ((1u << active) - 1u);
+                    float x[CONFIG_DIM_MAX];
+                    edge_point(base, delta, static_cast<float>(w0 + lane + 1) / static_cast<float>(n_wp), x);
+                    rc = prrtc_fkcc_warp(x, *fw, mask, (warp == 0 && fw_X) ? fw_X + lane : nullptr);
+                }
+                if (__syncthreads_or(rc != 0)) { if (tid == 0) any_collision_sh = 1; break; }
+            }
+        } else if (cc_coop) {
             prrtc_edge_cc_cooperative(base, delta, dim, n_wp, collision_ctx, cc_group_T,
                                       &any_collision_sh, constrained ? wp_sh : nullptr,
                                       constrained ? cons_sh : nullptr, min_vals, max_vals);
@@ -1628,7 +1625,7 @@ __device__ void plan_problem(
         const float* o_cfgs = (o_tree == 0) ? tree_a_configs : tree_b_configs;
         const float* o_cost = (o_tree == 0) ? tree_a_cost : tree_b_cost;
         // Fresh completed count for o_tree — more nodes may have been added by other blocks.
-        const int comp_o_conn = atomicAdd(&completed[o_tree], 0);
+        const int comp_o_conn = volatile_load(&completed[o_tree]);
 
         float local_min_sq2 = FLT_MAX;
         int   local_near2   = 0;
@@ -1675,7 +1672,7 @@ __device__ void plan_problem(
         bool extension_failed = false;
         for (int ext = 0; ext < n_extensions_sh; ++ext) {
             // Leave as soon as another block has solved the problem (block-uniform).
-            if (tid == 0) conn_stop_sh = atomicAdd(solved_out, 0) != 0;
+            if (tid == 0) conn_stop_sh = volatile_load(solved_out) != 0;
             __syncthreads();
             if (conn_stop_sh) { extension_failed = true; break; }
             if (constrained) {
@@ -1738,7 +1735,7 @@ __device__ void plan_problem(
     __shared__ int stop_sh;
     auto stopped = [&]() -> bool {
         __syncthreads();
-        if (tid == 0) stop_sh = atomicAdd(solved_out, 0) != 0;
+        if (tid == 0) stop_sh = volatile_load(solved_out) != 0;
         __syncthreads();
         return stop_sh != 0;
     };
@@ -1761,7 +1758,15 @@ __device__ void plan_problem(
         // --- Iteration accounting: the problem's budget is max_iterations per nominal block,
         // shared by however many blocks work on it (blocks move between problems). ---
         ++local_iter;
-        if (tid == 0) {
+        if (tid == 0 && block_budget) {
+            direct_sh = bid == 0 && local_iter == 1;
+            iters_sh = local_iter;
+            leave_sh = 0;
+            if (local_iter > max_iterations) {
+                if (atomicCAS(solved_out, 0, -1) == 0) *t_end = globaltimer_ns();
+                atomicMax(iter_count, max_iterations);
+            }
+        } else if (tid == 0) {
             const int w = atomicAdd(work, 1);
             direct_sh = (w == 0);
             iters_sh = w / num_new_samples + 1;
@@ -1790,15 +1795,28 @@ __device__ void plan_problem(
             continue;
         }
 
-        // --- Sample one configuration and select tree side (tid == 0) ---
-        if (tid == 0) {
-            for (int d = 0; d < dim; ++d) {
-                const int prime = prime_order[d % 16];
-                const float val = halton_next_runtime(prime, halton_st[d]);
-                sample_sh[d] = min_vals[d] + val * (max_vals[d] - min_vals[d]);
-                // AO-x: Halton -> Gaussian for the direction of the informed sample below.
-                if (ao) cfg_candidate_sh[d] = normcdfinvf(fminf(fmaxf(val, 1e-6f), 1.0f - 1e-6f));
+        // --- Sample one configuration (a thread per dimension: each has its own Halton
+        // stream), then select the tree side (tid == 0) ---
+        for (int d = tid; d < dim; d += blockDim.x) {
+            float val;
+            if (sampler == 1) {
+                // Cranley-Patterson: every block runs the bases 2, 3, 5, ... (base 2 by bit
+                // reversal), shifted mod 1 by a per-(block, dimension) hash.
+                unsigned h = static_cast<unsigned>(bid) * 0x9e3779b9u ^ static_cast<unsigned>(d) * 0x85ebca6bu;
+                h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+                val = (d == 0 ? static_cast<float>(__brev(static_cast<unsigned>(halton_st[d]++))) * 2.3283064365386963e-10f
+                              : halton_next_runtime(kHaltonPrimes[d - 1], halton_st[d]))
+                      + static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
+                if (val >= 1.0f) val -= 1.0f;
+            } else {
+                val = halton_next_runtime(prime_order[d], halton_st[d]);   // pRRTC
             }
+            sample_sh[d] = min_vals[d] + val * (max_vals[d] - min_vals[d]);
+            // AO-x: Halton -> Gaussian for the direction of the informed sample below.
+            if (ao) cfg_candidate_sh[d] = normcdfinvf(fminf(fmaxf(val, 1e-6f), 1.0f - 1e-6f));
+        }
+        __syncthreads();
+        if (tid == 0) {
             // Informed sampling: uniform in the prolate hyperspheroid of paths cheaper than
             // best_cost between the start and a random goal (several goals: their union).
             const float* f1 = tree_a_configs;
@@ -1830,8 +1848,8 @@ __device__ void plan_problem(
 
             // Tree-side balance: uses bid / gridDim.x ratio, matching pRRTC's
             // per-block bid / num_new_configs assignment.
-            const int size_a  = atomicAdd(&tree_sizes[0], 0);
-            const int size_b  = atomicAdd(&tree_sizes[1], 0);
+            const int size_a  = volatile_load(&tree_sizes[0]);
+            const int size_b  = volatile_load(&tree_sizes[1]);
             const int total   = size_a + size_b;
             const int nblocks = num_new_samples;
             int t_tree_id = 0;
@@ -1887,8 +1905,8 @@ __device__ void plan_problem(
 
         // Read completed counts (nodes fully written) — safe search range.
         // Uses min(allocated, completed) pattern from pRRTC.
-        const int comp_t = atomicAdd(&completed[t_tree_id], 0);
-        const int comp_o = atomicAdd(&completed[o_tree_id], 0);
+        const int comp_t = volatile_load(&completed[t_tree_id]);
+        const int comp_o = volatile_load(&completed[o_tree_id]);
         if (comp_t <= 0 || comp_o <= 0) { __syncthreads(); continue; }
 
         // --- Parallel nearest-neighbor search in t_tree (pRRTC-style reduction) ---
@@ -2077,6 +2095,19 @@ __global__ void prrax_init_batch_kernel(BatchLayout L, int skip_par_clear = 0) {
     __syncthreads();
 }
 
+// Fails every problem (solved = -1) when the sampling bounds leave the joint bounds the baked
+// pair proofs hold for (prrax::kProofLo / kProofHi; none without proofs).
+__global__ void prrax_proof_bounds_kernel(const float* __restrict__ lo, const float* __restrict__ hi, int dim,
+                                          int* __restrict__ solved, int batch) {
+    if constexpr (prrax::proofs_pruned) {
+        int bad = 0;
+        for (int d = threadIdx.x; d < dim; d += blockDim.x)
+            bad |= d >= prrax::n_proof_dims || lo[d] < prrax::kProofLo[d] - 1e-5f || hi[d] > prrax::kProofHi[d] + 1e-5f;
+        if (__syncthreads_or(bad))
+            for (int p = threadIdx.x; p < batch; p += blockDim.x) solved[p] = -1;
+    }
+}
+
 __global__ void prrax_roots_batch_kernel(BatchLayout L, const float* __restrict__ lo, const float* __restrict__ hi) {
     const int p = blockIdx.x;
     const size_t n = L.max_nodes;
@@ -2084,556 +2115,16 @@ __global__ void prrax_roots_batch_kernel(BatchLayout L, const float* __restrict_
                   lo, hi, L.solved + p, L.num_goals, L.dim, L.max_nodes);
 }
 
-// Lean 1-warp (32-thread) unconstrained fast-path kernel: tiny smem, warp-shuffle argmin,
-// 1 thread per waypoint warp-voting tip-to-root FKCC, smem obstacle cache, and in-kernel
-// path tracing (eliminates prrax_roots_batch_kernel and prrax_path_batch_kernel).
-// If meta_out != nullptr, writes [size_a, size_b, iters, solved, ktime_ms, path_len] at
-// meta_out + p * meta_stride (for single-buffer D2H in PrrtcFastFfi).
-__global__ void __launch_bounds__(32)
-prrax_plan_fast_kernel(
-    BatchLayout L, const float* __restrict__ min_vals, const float* __restrict__ max_vals,
-    float* __restrict__ path_out, int* __restrict__ path_len_out, float* __restrict__ ktime_out,
-    int max_path, int max_iterations, float step_size, int num_new_samples,
-    int balance_mode, float tree_ratio, int dynamic_domain,
-    float dd_alpha, float dd_radius, float dd_min_radius,
-    float* __restrict__ meta_out = nullptr, int meta_stride = 0,
-    unsigned long long* __restrict__ stats_out = nullptr,
-    unsigned int call_seed = 0u)
-{
-    constexpr int NQ = grim::robot::n_q;
-    constexpr int SMEM_MAX_SPH = 32;
-    constexpr int SMEM_MAX_CAP = 32;
-    constexpr int SMEM_MAX_BOX = 32;
-    constexpr int SMEM_MAX_HS  = 16;
-
-    const int tid = threadIdx.x;
-    const int bid = blockIdx.x;
-#ifdef PRRAX_STATS
-    unsigned long long st_t_enter = (tid == 0) ? (unsigned long long)clock64() : 0ull;
-    unsigned long long st_ext_att = 0, st_ext_rej_env = 0, st_ext_rej_self = 0;
-    unsigned long long st_conn_hops = 0, st_conn_rej = 0, st_nodes_added = 0, st_block_iters = 0;
-    unsigned long long st_cyc_sample = 0, st_cyc_nn = 0, st_cyc_fk = 0;
-    unsigned long long st_cyc_env = 0, st_cyc_self = 0, st_cyc_append = 0;
-    auto flush_stats = [&]() {
-        if (tid == 0 && stats_out != nullptr) {
-            unsigned long long tot = (unsigned long long)clock64() - st_t_enter;
-            unsigned long long accounted = st_cyc_sample + st_cyc_nn + st_cyc_fk + st_cyc_env + st_cyc_self + st_cyc_append;
-            unsigned long long st_cyc_other = (tot > accounted) ? (tot - accounted) : 0ull;
-            atomicAdd(&stats_out[0],  st_ext_att);
-            atomicAdd(&stats_out[1],  st_ext_rej_env);
-            atomicAdd(&stats_out[2],  st_ext_rej_self);
-            atomicAdd(&stats_out[3],  st_conn_hops);
-            atomicAdd(&stats_out[4],  st_conn_rej);
-            atomicAdd(&stats_out[5],  st_nodes_added);
-            atomicAdd(&stats_out[6],  st_block_iters);
-            atomicAdd(&stats_out[7],  st_cyc_sample);
-            atomicAdd(&stats_out[8],  st_cyc_nn);
-            atomicAdd(&stats_out[9],  st_cyc_fk);
-            atomicAdd(&stats_out[10], st_cyc_env);
-            atomicAdd(&stats_out[11], st_cyc_self);
-            atomicAdd(&stats_out[12], st_cyc_append);
-            atomicAdd(&stats_out[13], st_cyc_other);
-        }
-    };
-#else
-    (void)stats_out;
-#endif
-
-    __shared__ float smem_sph[SMEM_MAX_SPH * 4];
-    __shared__ float smem_cap[SMEM_MAX_CAP * 8];
-    __shared__ float smem_box[SMEM_MAX_BOX * 15];
-    __shared__ float smem_hs[SMEM_MAX_HS * 6];
-    __shared__ float smem_dmin_sph[SMEM_MAX_SPH];
-    __shared__ float smem_dmin_cap[SMEM_MAX_CAP];
-    __shared__ float smem_dmin_box[SMEM_MAX_BOX];
-    __shared__ float smem_X[(prrax::n_fused_frames <= 16 ? (12 * (prrax::n_fused_frames + 1)) : 1)][32];
-    __shared__ float lo_sh[NQ], hi_sh[NQ];
-    __shared__ float sample_sh[NQ], near_sh[NQ], cand_sh[NQ], delta_sh[NQ], curr_sh[NQ], vec_sh[NQ];
-
-    float cp_shift = 0.0f;
-    for (int d = tid; d < NQ; d += 32) {
-        lo_sh[d] = min_vals[d];
-        hi_sh[d] = max_vals[d];
-    }
-    if (tid < NQ) {
-        cp_shift = cp_shift_hash(static_cast<unsigned int>(bid), static_cast<unsigned int>(tid), call_seed);
-    }
-    __syncwarp();
-
-    int p = (L.batch == 1) ? 0 : (bid % L.batch);
-    if (L.batch > 1 && tid == 0) atomicAdd(&L.active[p], 1);
-
-    while (true) {
-        const size_t n = L.max_nodes;
-        float* ta_cfg = L.ta_cfg + (size_t)p * NQ * n;
-        float* tb_cfg = L.tb_cfg + (size_t)p * NQ * n;
-        int*   ta_par = L.ta_par + p * n;
-        int*   tb_par = L.tb_par + p * n;
-        float* ta_rad = L.radii + p * n;
-        float* tb_rad = L.radii + (L.batch + p) * n;
-        int*   sizes     = L.sizes + p * 2;
-        int*   completed = L.completed + p * 2;
-        int*   iter_out  = L.iters + p;
-        int*   conn_out  = L.conn + p * 3;
-        int*   solved    = L.solved + p;
-        int*   work      = L.work + p;
-        unsigned long long* t_start = L.t_start + p;
-        unsigned long long* t_end   = L.t_end + p;
-
-        // Build per-problem FastWorld, caching obstacles + exact suffix-min origin distances in smem.
-        const float* counts = L.counts + p * 4;
-        const int ns = static_cast<int>(counts[0]);
-        const int nc = static_cast<int>(counts[1]);
-        const int nb = static_cast<int>(counts[2]);
-        const int nh = static_cast<int>(counts[3]);
-        const float* g_sph = L.w_sph + (size_t)p * L.max_w[0] * 4;
-        const float* g_cap = L.w_cap + (size_t)p * L.max_w[1] * 7;
-        const float* g_box = L.w_box + (size_t)p * L.max_w[2] * 15;
-        const float* g_hs  = L.w_hs  + (size_t)p * L.max_w[3] * 6;
-
-        const bool sph_sm = (ns > 0 && ns <= SMEM_MAX_SPH);
-        const bool cap_sm = (nc > 0 && nc <= SMEM_MAX_CAP);
-        const bool box_sm = (nb > 0 && nb <= SMEM_MAX_BOX);
-        const bool hs_sm  = (nh > 0 && nh <= SMEM_MAX_HS);
-
-        if (sph_sm) {
-            for (int i = tid; i < ns * 4; i += 32) smem_sph[i] = g_sph[i];
-            __syncwarp();
-            if (tid < ns) {
-                const float* o = &smem_sph[tid * 4];
-                const float d = sqrtf(o[0]*o[0] + o[1]*o[1] + o[2]*o[2]) - o[3] - 1e-5f;
-                smem_dmin_sph[tid] = fmaxf(0.0f, d);
-            }
-            __syncwarp();
-            if (tid == 0) {
-                for (int i = ns - 2; i >= 0; --i) smem_dmin_sph[i] = fminf(smem_dmin_sph[i], smem_dmin_sph[i + 1]);
-            }
-        }
-        if (cap_sm) {
-            if (tid < nc) {
-                const float* c = &g_cap[tid * 7];
-                float* dst = &smem_cap[tid * 8];
-                const float vx = c[3] - c[0], vy = c[4] - c[1], vz = c[5] - c[2];
-                const float len2 = vx * vx + vy * vy + vz * vz;
-                const float inv_l2 = (len2 > 1e-12f) ? (1.0f / len2) : 0.0f;
-                dst[0] = c[0]; dst[1] = c[1]; dst[2] = c[2];
-                dst[3] = vx;   dst[4] = vy;   dst[5] = vz;
-                dst[6] = inv_l2; dst[7] = c[6];
-                const float t = fmaxf(0.0f, fminf(1.0f, -(c[0]*vx + c[1]*vy + c[2]*vz) * inv_l2));
-                const float cx = c[0] + t * vx, cy = c[1] + t * vy, cz = c[2] + t * vz;
-                const float d = sqrtf(cx*cx + cy*cy + cz*cz) - c[6] - 1e-5f;
-                smem_dmin_cap[tid] = fmaxf(0.0f, d);
-            }
-            __syncwarp();
-            if (tid == 0) {
-                for (int i = nc - 2; i >= 0; --i) smem_dmin_cap[i] = fminf(smem_dmin_cap[i], smem_dmin_cap[i + 1]);
-            }
-        }
-        if (box_sm) {
-            for (int i = tid; i < nb * 15; i += 32) smem_box[i] = g_box[i];
-            __syncwarp();
-            if (tid < nb) {
-                const float* b = &smem_box[tid * 15];
-                const float p1 = fabsf(b[0]*b[3] + b[1]*b[4] + b[2]*b[5]) - b[12];
-                const float p2 = fabsf(b[0]*b[6] + b[1]*b[7] + b[2]*b[8]) - b[13];
-                const float p3 = fabsf(b[0]*b[9] + b[1]*b[10] + b[2]*b[11]) - b[14];
-                const float mq1 = fmaxf(p1, 0.0f), mq2 = fmaxf(p2, 0.0f), mq3 = fmaxf(p3, 0.0f);
-                const float d = sqrtf(mq1*mq1 + mq2*mq2 + mq3*mq3) - 1e-5f;
-                smem_dmin_box[tid] = fmaxf(0.0f, d);
-            }
-            __syncwarp();
-            if (tid == 0) {
-                for (int i = nb - 2; i >= 0; --i) smem_dmin_box[i] = fminf(smem_dmin_box[i], smem_dmin_box[i + 1]);
-            }
-        }
-        if (hs_sm) for (int i = tid; i < nh * 6; i += 32) smem_hs[i] = g_hs[i];
-        __syncwarp();
-
-        FastWorld fw;
-        fw.sph = sph_sm ? smem_sph : g_sph;
-        fw.cap = cap_sm ? smem_cap : g_cap;
-        fw.box = box_sm ? smem_box : g_box;
-        fw.hs  = hs_sm  ? smem_hs  : g_hs;
-        fw.dmin_sph = sph_sm ? smem_dmin_sph : nullptr;
-        fw.dmin_cap = cap_sm ? smem_dmin_cap : nullptr;
-        fw.dmin_box = box_sm ? smem_dmin_box : nullptr;
-        fw.ns = ns; fw.nc = nc; fw.nb = nb; fw.nh = nh;
-        fw.cap_precomp = cap_sm ? 1 : 0;
-        fw.use_masks = (ns <= 32 && nc <= 32 && nb <= 32 && nh <= 32) ? 1 : 0;
-        fw.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0 || prrax::n_ungated_self_pairs > 0)) ? 1 : 0;
-        fw.solved = solved;
-
-        auto warp_argmin = [&](float& v, int& idx) {
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, v, off);
-                const int   oi = __shfl_down_sync(0xffffffffu, idx, off);
-                if (ov < v) { v = ov; idx = oi; }
-            }
-            v   = __shfl_sync(0xffffffffu, v, 0);
-            idx = __shfl_sync(0xffffffffu, idx, 0);
-        };
-
-        auto edge_in_collision = [&](const float* base, const float* delta) -> int {
-            if (warp_solved(solved, 0xffffffffu)) return 3;
-            float l2 = 0.f;
-            #pragma unroll
-            for (int d = 0; d < NQ; ++d) l2 += delta[d] * delta[d];
-            const int n_wp = max(1, static_cast<int>(ceilf(sqrtf(l2) * PRRAX_RESOLUTION)));
-            for (int w0 = 0; w0 < n_wp; w0 += 32) {
-                if (w0 > 0 && warp_solved(solved, 0xffffffffu)) return 3;
-                const int active = min(32, n_wp - w0);
-                const unsigned mask = (active == 32) ? 0xffffffffu : ((1u << active) - 1u);
-                int rc = 0;
-                if (tid < active) {
-                    float x[NQ];
-                    const float t = static_cast<float>(w0 + tid + 1) / static_cast<float>(n_wp);
-                    #pragma unroll
-                    for (int d = 0; d < NQ; ++d) x[d] = base[d] + t * delta[d];
-#ifdef PRRAX_STATS
-                    rc = prrtc_fkcc_warp(x, fw, mask, &smem_X[0][tid], &st_cyc_fk, &st_cyc_env, &st_cyc_self);
-#else
-                    rc = prrtc_fkcc_warp(x, fw, mask, &smem_X[0][tid]);
-#endif
-                }
-                if (__any_sync(0xffffffffu, rc != 0)) {
-                    int r0 = __shfl_sync(0xffffffffu, rc, 0);
-                    return r0 ? r0 : 1;
-                }
-            }
-            return 0;
-        };
-
-        auto write_meta = [&](int it_num, int solved_val) {
-            if (!meta_out) return;
-            float* m = meta_out + (size_t)p * meta_stride;
-            m[0] = static_cast<float>(min(volatile_load(&sizes[0]), L.max_nodes));
-            m[1] = static_cast<float>(min(volatile_load(&sizes[1]), L.max_nodes));
-            m[2] = static_cast<float>(it_num);
-            m[3] = static_cast<float>(solved_val);
-            m[4] = ktime_out[p];
-            m[5] = static_cast<float>(path_len_out[p]);
-        };
-
-        auto append_node = [&](int t_tree, int parent, const float* cfg) -> int {
-#ifdef PRRAX_STATS
-            unsigned long long t_ap0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
-#endif
-            float* cfgs    = (t_tree == 0) ? ta_cfg : tb_cfg;
-            int*   parents = (t_tree == 0) ? ta_par : tb_par;
-            float* radii   = (t_tree == 0) ? ta_rad : tb_rad;
-            int node = -1;
-            if (tid == 0) {
-                const int idx = atomicAdd(&sizes[t_tree], 1);
-                if (idx >= L.max_nodes) {
-                    if (atomicCAS(solved, 0, -1) == 0) {
-                        *t_end = globaltimer_ns();
-                        ktime_out[p] = static_cast<float>(*t_end - *t_start) * 1e-6f;
-                        path_len_out[p] = 0;
-                        write_meta(*iter_out, -1);
-                    }
-                    node = -1;
-                } else {
-                    node = idx;
-                    if (dynamic_domain) radii[idx] = FLT_MAX;
-                }
-            }
-            node = __shfl_sync(0xffffffffu, node, 0);
-            if (node < 0) {
-#ifdef PRRAX_STATS
-                if (tid == 0) st_cyc_append += ((unsigned long long)clock64() - t_ap0);
-#endif
-                return -1;
-            }
-            for (int d = tid; d < NQ; d += 32) cfgs[(size_t)d * n + node] = cfg[d];
-            __threadfence();
-            __syncwarp();
-            if (tid == 0) {
-                atomicExch(&parents[node], parent);
-                atomicAdd(&completed[t_tree], 1);
-#ifdef PRRAX_STATS
-                ++st_nodes_added;
-                st_cyc_append += ((unsigned long long)clock64() - t_ap0);
-#endif
-            }
-            return node;
-        };
-
-        auto connect_from = [&](int t_tree, int from_idx, const float* from_cfg, int it_num) -> bool {
-#ifdef PRRAX_STATS
-            unsigned long long t_nn0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
-#endif
-            const int o_tree = 1 - t_tree;
-            const float* o_cfgs = (o_tree == 0) ? ta_cfg : tb_cfg;
-            const int*   o_par  = (o_tree == 0) ? ta_par : tb_par;
-            const int comp_o = min(volatile_load(&completed[o_tree]), L.max_nodes);
-            float best_sq = FLT_MAX;
-            int   best_i  = 0;
-            for (int i = tid; i < comp_o; i += 32) {
-                if (volatile_load(&o_par[i]) < 0) continue;
-                float dsq = 0.0f;
-                #pragma unroll
-                for (int d = 0; d < NQ; ++d) {
-                    const float diff = __ldcg(&o_cfgs[(size_t)d * n + i]) - from_cfg[d];
-                    dsq += diff * diff;
-                }
-                if (dsq < best_sq) { best_sq = dsq; best_i = i; }
-            }
-            warp_argmin(best_sq, best_i);
-#ifdef PRRAX_STATS
-            if (tid == 0) st_cyc_nn += ((unsigned long long)clock64() - t_nn0);
-#endif
-            if (best_sq == FLT_MAX) return false;
-
-            const float cd = sqrtf(best_sq);
-            const float eff_step = step_size * (1.0f - 1e-5f);
-            const int n_ext = (eff_step > 1e-8f && cd > 1e-8f) ? static_cast<int>(ceilf(cd / eff_step)) : 0;
-            for (int d = tid; d < NQ; d += 32) {
-                curr_sh[d] = from_cfg[d];
-                const float tgt = __ldcg(&o_cfgs[(size_t)d * n + best_i]);
-                vec_sh[d] = (n_ext > 0) ? (tgt - from_cfg[d]) / static_cast<float>(n_ext) : 0.0f;
-            }
-            __syncwarp();
-
-            int ext_parent = from_idx;
-            for (int ext = 0; ext < n_ext; ++ext) {
-                if (warp_solved(solved, 0xffffffffu)) return false;
-#ifdef PRRAX_STATS
-                if (tid == 0) ++st_conn_hops;
-#endif
-                if (edge_in_collision(curr_sh, vec_sh) != 0) {
-#ifdef PRRAX_STATS
-                    if (tid == 0) ++st_conn_rej;
-#endif
-                    return false;
-                }
-                for (int d = tid; d < NQ; d += 32) curr_sh[d] += vec_sh[d];
-                __syncwarp();
-                const int eidx = append_node(t_tree, ext_parent, curr_sh);
-                if (eidx < 0) return false;
-                ext_parent = eidx;
-            }
-
-            if (tid == 0 && atomicCAS(solved, 0, 1) == 0) {
-                *t_end = globaltimer_ns();
-                conn_out[t_tree] = ext_parent;
-                conn_out[o_tree] = best_i;
-                conn_out[2] = t_tree;
-                atomicMax(iter_out, it_num);
-                float* p_dst = meta_out ? (meta_out + (size_t)p * meta_stride + 16) : (path_out + (size_t)p * max_path * NQ);
-                trace_path(solved, conn_out, ta_cfg, tb_cfg, ta_par, tb_par, nullptr, nullptr,
-                           p_dst, path_len_out + p,
-                           t_start, t_end, ktime_out + p, 0, NQ, L.max_nodes, max_path);
-                write_meta(it_num, 1);
-            }
-            return true;
-        };
-
-        int halton_st = 1;
-        int vamp_tree_id = 0;
-        int local_iter = 0;
-        bool did_direct = false;
-
-        while (true) {
-            if (warp_solved(solved, 0xffffffffu)) break;
-            ++local_iter;
-#ifdef PRRAX_STATS
-            if (tid == 0) ++st_block_iters;
-#endif
-
-            bool do_direct = false;
-            int iters_cur = local_iter;
-            if (L.batch == 1) {
-                do_direct = (bid == 0 && local_iter == 1);
-                if (local_iter > max_iterations) {
-                    if (tid == 0 && atomicCAS(solved, 0, -1) == 0) {
-                        *t_end = globaltimer_ns();
-                        ktime_out[p] = static_cast<float>(*t_end - *t_start) * 1e-6f;
-                        path_len_out[p] = 0;
-                        atomicMax(iter_out, max_iterations);
-                        write_meta(max_iterations, -1);
-                    }
-                    break;
-                }
-            } else {
-                int w = 0, leave = 0;
-                if (tid == 0) {
-                    w = atomicAdd(work, 1);
-                    if (w >= max_iterations * num_new_samples) {
-                        if (did_direct) {
-                            if (atomicCAS(solved, 0, -1) == 0) {
-                                *t_end = globaltimer_ns();
-                                ktime_out[p] = static_cast<float>(*t_end - *t_start) * 1e-6f;
-                                path_len_out[p] = 0;
-                                write_meta(max_iterations, -1);
-                            }
-                            atomicMax(iter_out, max_iterations);
-                        }
-                        leave = 1;
-                    }
-                }
-                w     = __shfl_sync(0xffffffffu, w, 0);
-                leave = __shfl_sync(0xffffffffu, leave, 0);
-                if (leave) break;
-                do_direct = (w == 0);
-                iters_cur = w / num_new_samples + 1;
-            }
-
-            if (do_direct) {
-                for (int d = tid; d < NQ; d += 32) near_sh[d] = ta_cfg[(size_t)d * n];
-                __syncwarp();
-                connect_from(0, 0, near_sh, iters_cur);
-                did_direct = true;
-                continue;
-            }
-
-            // Parallel Cranley-Patterson shifted Halton sampling (all NQ dims)
-#ifdef PRRAX_STATS
-            unsigned long long t_sp0 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
-#endif
-            for (int d = tid; d < NQ; d += 32) {
-                int st_d = halton_st;
-                const float sh = (d < 32) ? cp_shift : cp_shift_hash(static_cast<unsigned int>(bid), static_cast<unsigned int>(d), call_seed);
-                float val = halton_fast(d, st_d) + sh;
-                if (val >= 1.0f) val -= 1.0f;
-                sample_sh[d] = lo_sh[d] + val * (hi_sh[d] - lo_sh[d]);
-            }
-            ++halton_st;
-#ifdef PRRAX_STATS
-            __syncwarp();
-            if (tid == 0) st_cyc_sample += ((unsigned long long)clock64() - t_sp0);
-#endif
-
-            // Tree-side balance
-            int t_tree = 0;
-            if (tid == 0) {
-                const int size_a = volatile_load(&sizes[0]);
-                const int size_b = volatile_load(&sizes[1]);
-                const int total  = size_a + size_b;
-                const int nblocks = num_new_samples;
-                const int vbid = bid % nblocks;
-                if (balance_mode == 0 || local_iter == 1) {
-                    t_tree = (vbid < (nblocks / 2)) ? 0 : 1;
-                } else if (balance_mode == 1) {
-                    const int diff = (size_a >= size_b) ? (size_a - size_b) : (size_b - size_a);
-                    const float ratio = (total > 0) ? (static_cast<float>(size_a) / total) : 0.5f;
-                    if (diff < static_cast<int>(1.5f * nblocks)) {
-                        t_tree = (vbid < static_cast<int>(nblocks * (1.0f - ratio))) ? 0 : 1;
-                    } else {
-                        t_tree = (ratio < tree_ratio) ? 0 : 1;
-                    }
-                } else if (balance_mode == 2) {
-                    const int o_id = 1 - vamp_tree_id;
-                    const int t_sz = (vamp_tree_id == 0) ? size_a : size_b;
-                    const int o_sz = (o_id == 0) ? size_a : size_b;
-                    const float ratio = (t_sz > 0) ? fabsf(static_cast<float>(t_sz - o_sz) / static_cast<float>(t_sz)) : 0.0f;
-                    if (ratio < tree_ratio) vamp_tree_id = 1 - vamp_tree_id;
-                    t_tree = vamp_tree_id;
-                } else {
-                    t_tree = (size_a <= size_b) ? 0 : 1;
-                }
-            }
-            t_tree = __shfl_sync(0xffffffffu, t_tree, 0);
-            __syncwarp();
-
-            const float* t_cfgs = (t_tree == 0) ? ta_cfg : tb_cfg;
-            const int*   t_par  = (t_tree == 0) ? ta_par : tb_par;
-            float*       t_rad  = (t_tree == 0) ? ta_rad : tb_rad;
-
-            const int comp_t = min(volatile_load(&completed[t_tree]), L.max_nodes);
-            if (comp_t <= 0) continue;
-
-            // Warp-parallel nearest-neighbor scan (coalesced SoA)
-#ifdef PRRAX_STATS
-            unsigned long long t_nn1 = (tid == 0) ? (unsigned long long)clock64() : 0ull;
-#endif
-            float best_sq = FLT_MAX;
-            int   best_i  = 0;
-            for (int i = tid; i < comp_t; i += 32) {
-                if (volatile_load(&t_par[i]) < 0) continue;
-                float dsq = 0.0f;
-                #pragma unroll
-                for (int d = 0; d < NQ; ++d) {
-                    const float diff = __ldcg(&t_cfgs[(size_t)d * n + i]) - sample_sh[d];
-                    dsq += diff * diff;
-                }
-                if (dsq < best_sq) { best_sq = dsq; best_i = i; }
-            }
-            warp_argmin(best_sq, best_i);
-#ifdef PRRAX_STATS
-            if (tid == 0) st_cyc_nn += ((unsigned long long)clock64() - t_nn1);
-#endif
-            if (best_sq == FLT_MAX) continue;
-
-            const float nd = sqrtf(best_sq);
-            if (dynamic_domain) {
-                int skip = 0;
-                if (tid == 0) skip = (__ldcg(&t_rad[best_i]) < nd) ? 1 : 0;
-                if (__shfl_sync(0xffffffffu, skip, 0)) continue;
-            }
-
-            const float sc = (nd > 1e-8f) ? fminf(1.0f, (step_size * (1.0f - 1e-5f)) / nd) : 1.0f;
-            for (int d = tid; d < NQ; d += 32) {
-                const float base = __ldcg(&t_cfgs[(size_t)d * n + best_i]);
-                near_sh[d]  = base;
-                cand_sh[d]  = base + (sample_sh[d] - base) * sc;
-                delta_sh[d] = cand_sh[d] - base;
-            }
-            __syncwarp();
-
-#ifdef PRRAX_STATS
-            if (tid == 0) ++st_ext_att;
-#endif
-            const int ext_rc = edge_in_collision(near_sh, delta_sh);
-            if (ext_rc != 0) {
-#ifdef PRRAX_STATS
-                if (tid == 0) {
-                    if (ext_rc == 1) ++st_ext_rej_env;
-                    else if (ext_rc == 2) ++st_ext_rej_self;
-                }
-#endif
-                if (tid == 0 && dynamic_domain) {
-                    prrtc_radius_shrink_atomic(t_rad, best_i, dd_alpha, dd_radius, dd_min_radius);
-                }
-                continue;
-            }
-
-            if (tid == 0 && dynamic_domain) prrtc_radius_grow_atomic(t_rad, best_i, dd_alpha);
-            const int new_idx = append_node(t_tree, best_i, cand_sh);
-            if (new_idx < 0) continue;
-
-            if (connect_from(t_tree, new_idx, cand_sh, iters_cur)) break;
-        }
-
-        if (L.batch == 1) {
-#ifdef PRRAX_STATS
-            flush_stats();
-#endif
-            return;
-        }
-
-        int next_p = -1;
-        if (tid == 0) {
-            atomicSub(&L.active[p], 1);
-            int best = -1, best_n = INT_MAX;
-            for (int t = 1; t <= L.batch && best_n > 0; ++t) {
-                const int q = (p + t) % L.batch;
-                if (volatile_load(&L.solved[q]) != 0) continue;
-                if (volatile_load(&L.work[q]) >= max_iterations * num_new_samples) continue;
-                const int a = volatile_load(&L.active[q]);
-                if (a < best_n) { best_n = a; best = q; }
-            }
-            if (best >= 0) atomicAdd(&L.active[best], 1);
-            next_p = best;
-        }
-        p = __shfl_sync(0xffffffffu, next_p, 0);
-        if (p < 0) {
-#ifdef PRRAX_STATS
-            flush_stats();
-#endif
-            return;
-        }
-    }
+// Dynamic shared memory of prrax_plan_batch_kernel (floats): an edge's waypoints, then the
+// edge-check scratch -- the cooperative checker's per-group frames or the warp checker's FK
+// buffer, whichever the launch can use (never both in one edge check).
+static inline size_t prrax_plan_smem_floats(int threads, int granularity, int collision_mode, int heightmap) {
+    const size_t wp = (size_t)granularity * CONFIG_DIM_MAX;
+    const size_t cc = (collision_mode == 3 && prrax::coarse_enabled && prrax::n_fused_frames <= PRRAX_CC_MAX_FRAMES)
+                    ? (size_t)(threads / PRRTC_CC_LANES) * PRRAX_CC_X : 0;
+    const size_t fx = ((collision_mode == 0 || collision_mode == 2 || collision_mode == 3) && !heightmap
+                       && prrax::n_fused_frames <= 16) ? (size_t)PRRAX_FW_X_ROWS * 32 : 0;
+    return ((wp + 3) & ~size_t(3)) + std::max(cc, fx);
 }
 
 // One persistent launch for the whole batch: every block works on one problem at a time and,
@@ -2643,7 +2134,7 @@ __global__ void prrax_plan_batch_kernel(
     BatchLayout L, const float* __restrict__ min_vals, const float* __restrict__ max_vals,
     int collision_mode, float collision_margin, int max_iterations, float step_size,
     int num_new_samples, int balance_mode, float tree_ratio, int dynamic_domain,
-    float dd_alpha, float dd_radius, float dd_min_radius, int granularity)
+    float dd_alpha, float dd_radius, float dd_min_radius, int granularity, int sampler = 0)
 {
     __shared__ int p_sh;
 #ifdef PRRAX_EDGE_TRACED
@@ -2654,8 +2145,24 @@ __global__ void prrax_plan_batch_kernel(
 #endif
     int p = blockIdx.x % L.batch;   // first assignment: spread evenly
     if (threadIdx.x == 0) atomicAdd(&L.active[p], 1);
+    // Unconstrained edges of the binary checkers (modes 0, 2, 3) go to the warp checker on a
+    // per-problem shared-memory copy of the world; the heightmap has no warp-checker test.
+    __shared__ FastWorldCache fw_cache;
+    extern __shared__ float prrax_dyn_smem[];   // prrax_plan_smem_floats
+    float* wp_buf = prrax_dyn_smem;
+    float* scratch = prrax_dyn_smem + ((granularity * CONFIG_DIM_MAX + 3) & ~3);
+    const bool use_fw = (collision_mode == 0 || collision_mode == 2 || collision_mode == 3) && !L.heightmap
+                        && L.dim == grim::robot::n_q;
     while (true) {
         const size_t n = L.max_nodes;
+        FastWorld fw;
+        if (use_fw) {
+            const float* c = L.counts + p * 4;
+            fw_build(fw_cache, fw, L.w_sph + (size_t)p * L.max_w[0] * 4, static_cast<int>(c[0]),
+                     L.w_cap + (size_t)p * L.max_w[1] * 7, static_cast<int>(c[1]),
+                     L.w_box + (size_t)p * L.max_w[2] * 15, static_cast<int>(c[2]),
+                     L.w_hs + (size_t)p * L.max_w[3] * 6, static_cast<int>(c[3]), L.solved + p);
+        }
         CollisionContext ctx;
         ctx.world_spheres = L.w_sph + (size_t)p * L.max_w[0] * 4;
         ctx.world_capsules = L.w_cap + (size_t)p * L.max_w[1] * 7;
@@ -2673,7 +2180,9 @@ __global__ void prrax_plan_batch_kernel(
             ctx, L.counts + p * 4, max_iterations, step_size, num_new_samples,
             balance_mode, tree_ratio, dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
             L.dim, L.max_nodes, granularity, L.cons + p * PRRAX_CONS_SIZE,
-            L.cost + p * n, L.cost + (L.batch + p) * n, L.best[p], L.num_goals);
+            L.cost + p * n, L.cost + (L.batch + p) * n, L.best[p], L.num_goals,
+            wp_buf, scratch, use_fw ? &fw : nullptr, prrax::n_fused_frames <= 16 ? scratch : nullptr,
+            L.batch == 1, sampler);
         __syncthreads();
         if (threadIdx.x == 0) {
             atomicSub(&L.active[p], 1);
@@ -3029,7 +2538,34 @@ __global__ void prrax_shortcut_batch_kernel(
 // and latches prrax_scratch_failed() for the handler to report.
 inline thread_local ffi::ScratchAllocator* prrax_scratch_cur = nullptr;
 inline thread_local bool prrax_scratch_bad = false;
+// Without XLA (the direct C entry point): a per-thread, per-device arena of cudaMalloc'd chunks
+// whose bump offsets reset per call; chunks are kept, so steady-state calls allocate nothing.
+struct PrraxArena {
+    struct Chunk { char* p; size_t cap, used; };
+    std::vector<Chunk> chunks;
+    void reset() { for (auto& c : chunks) c.used = 0; }
+    void* alloc(size_t bytes) {
+        bytes = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
+        for (auto& c : chunks)
+            if (c.cap - c.used >= bytes) { void* r = c.p + c.used; c.used += bytes; return r; }
+        Chunk c{nullptr, std::max<size_t>(bytes, size_t(64) << 20), 0};
+        if (cudaMalloc(&c.p, c.cap) != cudaSuccess) {
+            c.cap = bytes;
+            if (cudaMalloc(&c.p, c.cap) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        }
+        c.used = bytes;
+        chunks.push_back(c);
+        return c.p;
+    }
+    ~PrraxArena() { for (auto& c : chunks) cudaFree(c.p); }
+};
+inline thread_local PrraxArena* prrax_arena_cur = nullptr;
 inline void* prrax_scratch(size_t bytes) {
+    if (!prrax_scratch_cur && prrax_arena_cur) {
+        void* r = prrax_arena_cur->alloc(bytes);
+        if (!r) prrax_scratch_bad = true;
+        return r;
+    }
     if (!prrax_scratch_cur) { prrax_scratch_bad = true; return nullptr; }
     auto p = prrax_scratch_cur->Allocate(bytes ? bytes : 16, 16);   // 16 B: always accepted by XLA
     if (!p.has_value()) { prrax_scratch_bad = true; return nullptr; }
@@ -3048,9 +2584,8 @@ struct PlannerPool {
     int* queue = nullptr;                     // shortcut-graph (phase 2) work counter
     float* seg = nullptr;    size_t seg_cap = 0;   // shortcut segments [batch, seg_max, dim]
     int grid_cap = 0;                         // resident blocks of the planner kernel (whole GPU)
-    int fast_cap = 0;                         // resident blocks of the fast unconstrained kernel
     int sc_cap = 0;                           // ... and of the shortcut kernel
-    cudaError_t reserve(int batch, size_t n_radii, int threads) {
+    cudaError_t reserve(int batch, size_t n_radii, int threads, size_t plan_smem = 0) {
         if (n_radii > radii_cap) {
             radii = static_cast<float*>(prrax_scratch(sizeof(float) * n_radii));
             if (!radii) { radii_cap = 0; return cudaErrorMemoryAllocation; }
@@ -3063,21 +2598,19 @@ struct PlannerPool {
             batch_cap = batch;
         }
         // occupancy depends only on the device and block size: cached per thread
-        static thread_local int cap_dev = -1, cap_threads = -1, cap = 0, cap_fast = 0, cap_sc = 0;
+        static thread_local int cap_dev = -1, cap_threads = -1, cap = 0, cap_sc = 0;
+        static thread_local size_t cap_smem = ~size_t(0);
         int dev = 0;
         cudaGetDevice(&dev);
-        if (dev != cap_dev || threads != cap_threads) {
+        if (dev != cap_dev || threads != cap_threads || plan_smem != cap_smem) {
             int sms = 0, per_sm = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_plan_batch_kernel, threads, 0);
-            cap = std::max(1, sms * per_sm); cap_dev = dev; cap_threads = threads;
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_plan_fast_kernel, 32, 0);
-            cap_fast = std::max(1, sms * per_sm);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_plan_batch_kernel, threads, plan_smem);
+            cap = std::max(1, sms * per_sm); cap_dev = dev; cap_threads = threads; cap_smem = plan_smem;
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_shortcut_batch_kernel, threads, 0);
             cap_sc = std::max(1, sms * per_sm);
         }
         grid_cap = cap;
-        fast_cap = cap_fast;
         sc_cap = cap_sc;
         return cudaSuccess;
     }
@@ -3102,6 +2635,11 @@ struct PrraxScratchScope {
         : prev(prrax_scratch_cur), prev_pool(prrax_pool_cur), prev_bad(prrax_scratch_bad) {
         prrax_scratch_cur = &s; prrax_pool_cur = &pool; prrax_scratch_bad = false;
     }
+    // Arena scope (no XLA): allocations come from prrax_arena_cur.
+    PrraxScratchScope()
+        : prev(prrax_scratch_cur), prev_pool(prrax_pool_cur), prev_bad(prrax_scratch_bad) {
+        prrax_scratch_cur = nullptr; prrax_pool_cur = &pool; prrax_scratch_bad = false;
+    }
     ~PrraxScratchScope() {
         prrax_scratch_cur = prev; prrax_pool_cur = prev_pool; prrax_scratch_bad = prev_bad || prrax_scratch_bad;
     }
@@ -3123,7 +2661,8 @@ struct PrraxPlanSettings {
     int batch, dim, num_goals; int mw[4];
     int warps_per_problem;   // block = 32 * this threads (1, 2, 4); 0 (unset) = 1
     int heightmap = 0;       // 1: the packed inputs end with a heightmap block (CollisionContext::heightmap)
-    int fast_path = 0;       // 1: unconstrained, non-AO, no heightmap, binary/coarse -> prrax_plan_fast_kernel
+    int fast_path = 0;       // ignored: one planner kernel serves every problem (kept for positional initialisers)
+    int sampler = 0;         // 0: pRRTC's shuffled-prime Halton; 1: Cranley-Patterson-shifted Halton
 };
 
 // The planner on raw device pointers: setup, persistent planning, path tracing and (optionally)
@@ -3153,10 +2692,12 @@ static cudaError_t prrax_plan_raw(cudaStream_t stream, const float* inputs, cons
     const int max_path = B.max_path;
     if (!prrax_pool_cur) return cudaErrorInvalidValue;   // no PrraxScratchScope open
     if (granularity < 1 || granularity > PRRAX_W_MAX) return cudaErrorInvalidValue;
+    if (dim != grim::robot::n_q) return cudaErrorInvalidValue;   // configurations: the robot's actuated joints
     PlannerPool& g_pool = *prrax_pool_cur;
     const int min_warps = (granularity + 31) / 32;
     const int threads = std::min(PRRTC_BLOCK_THREADS_MAX, 32 * std::max(min_warps, std::max(1, S.warps_per_problem)));
-    cudaError_t e = g_pool.reserve(batch, (size_t)4 * batch * max_nodes, threads);
+    const size_t plan_smem = sizeof(float) * prrax_plan_smem_floats(threads, granularity, collision_mode, S.heightmap);
+    cudaError_t e = g_pool.reserve(batch, (size_t)4 * batch * max_nodes, threads, plan_smem);
     if (e != cudaSuccess) return e;
 
     BatchLayout L;
@@ -3181,16 +2722,10 @@ static cudaError_t prrax_plan_raw(cudaStream_t stream, const float* inputs, cons
     }
     prrax_init_batch_kernel<<<batch, 256, 0, stream>>>(L, skip_par_clear);
 
-    if (S.fast_path && !S.heightmap && (collision_mode == 0 || collision_mode == 2 || collision_mode == 3)
-        && dim == grim::robot::n_q) {
-        const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * S.num_new_samples, g_pool.fast_cap));
-        prrax_ev_begin(stream);
-        prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
-            L, min_in, max_in, B.path, B.path_len, B.ktime, max_path,
-            S.max_iterations, step_size, S.num_new_samples, S.balance_mode, S.tree_ratio,
-            S.dynamic_domain, S.dd_alpha, S.dd_radius, S.dd_min_radius);
-        prrax_ev_end(stream);
-    } else {
+    // Joint-limit proofs (auto coarse SRDF) hold only inside the bounds they were made for: a
+    // call sampling outside them fails every problem instead of planning on pruned pairs.
+    prrax_proof_bounds_kernel<<<1, 32, 0, stream>>>(min_in, max_in, dim, B.solved, batch);
+    {
         prrax_roots_batch_kernel<<<batch, 32, 0, stream>>>(L, min_in, max_in);
         // A problem gets num_new_samples blocks while the batch is large; the grid never exceeds
         // what is resident at once (a persistent kernel must not wait on unscheduled blocks).
@@ -3208,10 +2743,12 @@ static cudaError_t prrax_plan_raw(cudaStream_t stream, const float* inputs, cons
             }
         }
 #endif
-        prrax_plan_batch_kernel<<<grid, threads, 0, stream>>>(
+        prrax_ev_begin(stream);
+        prrax_plan_batch_kernel<<<grid, threads, plan_smem, stream>>>(
             L, min_in, max_in, collision_mode, collision_margin,
             S.max_iterations, step_size, S.num_new_samples, S.balance_mode, S.tree_ratio, S.dynamic_domain,
-            S.dd_alpha, S.dd_radius, S.dd_min_radius, granularity);
+            S.dd_alpha, S.dd_radius, S.dd_min_radius, granularity, S.sampler);
+        prrax_ev_end(stream);
         prrax_path_batch_kernel<<<batch, 32, 0, stream>>>(L, B.path, B.path_len,
                                                            B.ktime,
                                                            (wps_size > 1) ? granularity - 1 : 0, max_path);
@@ -3286,7 +2823,7 @@ static ffi::Error PrrtcPlannerImpl(
     float collision_margin,
     int shortcut_rounds,
     int batch, int dim, int num_goals, int mw0, int mw1, int mw2, int mw3,
-    int warps_per_problem, int heightmap, int fast_path
+    int warps_per_problem, int heightmap, int sampler
 ) {
     PrraxPlanBuffers B{tree_a_configs->typed_data(), tree_b_configs->typed_data(),
                        tree_a_parents->typed_data(), tree_b_parents->typed_data(),
@@ -3299,7 +2836,7 @@ static ffi::Error PrrtcPlannerImpl(
     PrraxPlanSettings S{max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
                         dynamic_domain, dd_alpha, dd_radius, dd_min_radius, max_nodes, granularity,
                         collision_mode, collision_margin, shortcut_rounds, batch, dim, num_goals,
-                        {mw0, mw1, mw2, mw3}, warps_per_problem, heightmap, fast_path};
+                        {mw0, mw1, mw2, mw3}, warps_per_problem, heightmap, 0, sampler};
     PrraxScratchScope scope(scratch);
     const cudaError_t e = prrax_plan_raw(stream, inputs.typed_data(), B, S);
     if (e != cudaSuccess) return ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
@@ -3349,268 +2886,136 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int>("mw3")
         .Attr<int>("warps_per_problem")
         .Attr<int>("heightmap")   // 1: the packed inputs end with a heightmap block
-        .Attr<int>("fast_path")   // 1: unconstrained 1-warp fast path
+        .Attr<int>("sampler")     // 0: pRRTC's shuffled-prime Halton, 1: Cranley-Patterson Halton
 );
 
-// Single-output FFI handler for unconstrained non-AO solves with return_trees=False:
-// allocates all tree/state buffers from XLA's ScratchAllocator and returns ONE compact
-// float32 buffer [batch, 16 + max_path * dim] so JAX does 1 tiny D2H copy instead of 7.
-static ffi::Error PrrtcFastImpl(
-    cudaStream_t stream,
-    ffi::ScratchAllocator scratch,
-    ffi::Buffer<ffi::DataType::F32> inputs,
-    ffi::Result<ffi::Buffer<ffi::DataType::F32>> out_buf,
-    int max_iterations,
-    float step_size,
-    int num_new_samples,
-    int balance_mode,
-    float tree_ratio,
-    int dynamic_domain,
-    float dd_alpha,
-    float dd_radius,
-    float dd_min_radius,
-    int max_nodes,
-    int max_path,
-    int batch, int dim, int num_goals, int mw0, int mw1, int mw2, int mw3
-) {
+
+// ---- Compact entry points: the same launcher (prrax_plan_raw), trees in scratch, one output ----
+// out [batch, 16 + max_path * dim]: per problem [size_a, size_b, iterations, solved, kernel ms,
+// path_len, 0 x 10] then its path (path_len waypoints; -length if it did not fit, 0 unsolved).
+__global__ void prrax_pack_compact_kernel(const int* __restrict__ sizes, const int* __restrict__ iters,
+                                          const int* __restrict__ solved, const float* __restrict__ ktime,
+                                          const int* __restrict__ path_len, const float* __restrict__ path,
+                                          float* __restrict__ out, int max_nodes, int max_path, int dim) {
+    const int p = blockIdx.x;
+    float* m = out + (size_t)p * (16 + (size_t)max_path * dim);
+    const int len = path_len[p];
+    if (threadIdx.x < 16) {
+        const int k = threadIdx.x;
+        m[k] = k == 0 ? (float)min(sizes[2 * p], max_nodes) : k == 1 ? (float)min(sizes[2 * p + 1], max_nodes)
+             : k == 2 ? (float)iters[p] : k == 3 ? (float)solved[p] : k == 4 ? ktime[p]
+             : k == 5 ? (float)len : 0.f;
+    }
+    for (int i = threadIdx.x; i < max(len, 0) * dim; i += blockDim.x)
+        m[16 + i] = path[(size_t)p * max_path * dim + i];
+}
+
+// Trees and counters in scratch (prrax_scratch: XLA's or the arena), then prrax_plan_raw and the
+// pack. wps: constrained problems' edge waypoints are stored (S.granularity - 1 per node).
+static cudaError_t prrax_plan_compact(cudaStream_t stream, const float* inputs, float* out,
+                                      const PrraxPlanSettings& S, int max_path, int constrained) {
+    const size_t n = S.max_nodes, b = S.batch;
+    const size_t wps_size = constrained && S.granularity > 1 ? n * (S.granularity - 1) * S.dim : 1;
+    auto f = [](size_t k) { return static_cast<float*>(prrax_scratch(sizeof(float) * std::max<size_t>(k, 1))); };
+    auto i = [](size_t k) { return static_cast<int*>(prrax_scratch(sizeof(int) * std::max<size_t>(k, 1))); };
+    PrraxPlanBuffers B{f(b * S.dim * n), f(b * S.dim * n), i(b * n), i(b * n),
+                       i(2 * b), i(2 * b), i(b), i(3 * b), i(b),
+                       f(b), f(b * wps_size), f(b * wps_size),
+                       f(b * max_path * S.dim), i(b), wps_size, max_path};
+    if (prrax_scratch_failed()) return cudaErrorMemoryAllocation;
+    cudaError_t e = prrax_plan_raw(stream, inputs, B, S);
+    if (e != cudaSuccess) return e;
+    prrax_pack_compact_kernel<<<S.batch, 128, 0, stream>>>(B.sizes, B.iters, B.solved, B.ktime, B.path_len, B.path,
+                                                          out, S.max_nodes, max_path, S.dim);
+    return cudaGetLastError();
+}
+
+// JAX entry (one small output, for calls that do not want the trees): the packed inputs and
+// settings of PrrtcPlannerFfi.
+static ffi::Error PrrtcCompactImpl(
+    cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::Buffer<ffi::DataType::F32> inputs,
+    ffi::Result<ffi::Buffer<ffi::DataType::F32>> out,
+    int max_iterations, float step_size, int num_new_samples, int balance_mode, float tree_ratio,
+    int dynamic_domain, float dd_alpha, float dd_radius, float dd_min_radius, int max_nodes, int granularity,
+    int collision_mode, float collision_margin, int shortcut_rounds, int batch, int dim, int num_goals,
+    int mw0, int mw1, int mw2, int mw3, int warps_per_problem, int heightmap, int sampler, int max_path,
+    int constrained) {
+    PrraxPlanSettings S{max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
+                        dynamic_domain, dd_alpha, dd_radius, dd_min_radius, max_nodes, granularity,
+                        collision_mode, collision_margin, shortcut_rounds, batch, dim, num_goals,
+                        {mw0, mw1, mw2, mw3}, warps_per_problem, heightmap, 0, sampler};
     PrraxScratchScope scope(scratch);
-    const size_t n = max_nodes;
-    const size_t cfg_elems = (size_t)batch * dim * n;
-    const size_t par_elems = (size_t)batch * n;
-
-    // Cache fast kernel occupancy once per thread (avoid cudaGetDevice on every solve).
-    static thread_local int fast_cap = 0;
-    if (fast_cap == 0) {
-        int dev = 0, sms = 0, per_sm = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_plan_fast_kernel, 32, 0);
-        fast_cap = std::max(1, sms * per_sm);
-    }
-
-    // Single combined XLA scratch allocation (16-byte aligned regions).
-    auto align16 = [](size_t x) -> size_t { return (x + 15u) & ~size_t(15u); };
-    const size_t off_ta_cfg = 0;
-    const size_t off_tb_cfg = align16(off_ta_cfg + sizeof(float) * cfg_elems);
-    const size_t off_ta_par = align16(off_tb_cfg + sizeof(float) * cfg_elems);
-    const size_t off_tb_par = align16(off_ta_par + sizeof(int) * par_elems);
-    const size_t off_radii  = align16(off_tb_par + sizeof(int) * par_elems);
-    const size_t off_meta_i = align16(off_radii  + sizeof(float) * (size_t)2 * batch * n);
-    const size_t off_ints   = align16(off_meta_i + sizeof(int) * batch * 10);
-    const size_t off_times  = align16(off_ints   + sizeof(int) * batch * 2);
-    const size_t off_ktime  = align16(off_times  + sizeof(unsigned long long) * batch * 2);
-    const size_t total_bytes = align16(off_ktime + sizeof(float) * batch);
-
-    char* base = static_cast<char*>(prrax_scratch(total_bytes));
-    if (!base) return ffi::Error(ffi::ErrorCode::kInternal, "XLA scratch allocation failed");
-
-    float* ta_cfg = reinterpret_cast<float*>(base + off_ta_cfg);
-    float* tb_cfg = reinterpret_cast<float*>(base + off_tb_cfg);
-    int*   ta_par = reinterpret_cast<int*>(base + off_ta_par);
-    int*   tb_par = reinterpret_cast<int*>(base + off_tb_par);
-    float* radii  = reinterpret_cast<float*>(base + off_radii);
-    int*   meta_i = reinterpret_cast<int*>(base + off_meta_i);
-    int*   ints   = reinterpret_cast<int*>(base + off_ints);
-    unsigned long long* times = reinterpret_cast<unsigned long long*>(base + off_times);
-    float* ktime  = reinterpret_cast<float*>(base + off_ktime);
-
-    const float* in = inputs.typed_data();
-    const float* starts_in = in;                 in += (size_t)batch * dim;
-    const float* goals_in  = in;                 in += (size_t)batch * num_goals * dim;
-    const float* min_in    = in;                 in += dim;
-    const float* max_in    = in;                 in += dim;
-    const float* w_sph     = in;                 in += (size_t)batch * mw0 * 4;
-    const float* w_cap     = in;                 in += (size_t)batch * mw1 * 7;
-    const float* w_box     = in;                 in += (size_t)batch * mw2 * 15;
-    const float* w_hs      = in;                 in += (size_t)batch * mw3 * 6;
-    const float* counts_in = in;                 in += (size_t)batch * 4;
-    const float* best_in   = in;
-
-    BatchLayout L;
-    L.ta_cfg = ta_cfg; L.tb_cfg = tb_cfg;
-    L.wps_a = nullptr; L.wps_b = nullptr; L.radii = radii;
-    L.cost = nullptr;
-    L.ta_par = ta_par; L.tb_par = tb_par;
-    L.sizes     = meta_i;
-    L.completed = meta_i + batch * 2;
-    L.iters     = meta_i + batch * 4;
-    L.conn      = meta_i + batch * 5;
-    L.solved    = meta_i + batch * 8;
-    int* path_len = meta_i + batch * 9;
-    L.work = ints; L.active = ints + batch;
-    L.t_start = times; L.t_end = times + batch;
-    L.starts = starts_in; L.goals = goals_in; L.cons = nullptr; L.best = best_in;
-    L.w_sph = w_sph; L.w_cap = w_cap; L.w_box = w_box; L.w_hs = w_hs;
-    L.counts = counts_in; L.heightmap = nullptr;
-    L.batch = batch; L.dim = dim; L.num_goals = num_goals; L.max_nodes = max_nodes; L.wps_size = 1;
-    L.max_w[0] = mw0; L.max_w[1] = mw1; L.max_w[2] = mw2; L.max_w[3] = mw3;
-
-    const int skip_par_clear = (max_nodes > 16384) ? 1 : 0;
-    if (skip_par_clear) {
-        cudaMemsetAsync(ta_par, 0xff, sizeof(int) * par_elems, stream);
-        cudaMemsetAsync(tb_par, 0xff, sizeof(int) * par_elems, stream);
-    }
-    prrax_init_batch_kernel<<<batch, 256, 0, stream>>>(L, skip_par_clear);
-
-    const int fast_grid = static_cast<int>(std::min<long long>((long long)batch * num_new_samples, fast_cap));
-    const int meta_stride = 16 + max_path * dim;
-#ifdef PRRAX_STATS
-    unsigned long long* d_stats = prrax_stats_prepare(stream);
-#else
-    unsigned long long* d_stats = nullptr;
-#endif
-    const unsigned int call_seed = ++g_prrax_call_counter;
-    prrax_ev_begin(stream);
-    prrax_plan_fast_kernel<<<fast_grid, 32, 0, stream>>>(
-        L, min_in, max_in, nullptr, path_len, ktime, max_path,
-        max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
-        dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
-        out_buf->typed_data(), meta_stride, d_stats, call_seed);
-    prrax_ev_end(stream);
-
-    const cudaError_t e = cudaGetLastError();
+    const cudaError_t e = prrax_plan_compact(stream, inputs.typed_data(), out->typed_data(), S, max_path, constrained);
     return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
 }
 
-// Direct C entry point for eager single-problem prrtc_plan calls: bypasses XLA/JAX FFI dispatch
-// and scratch overhead while running the exact same prrax_init_batch_kernel + prrax_plan_fast_kernel.
-extern "C" __attribute__((visibility("default"))) int prrax_plan_fast_direct(
-    const float* h_in, int in_floats,
-    float* h_out, int out_floats,
-    int max_iterations, float step_size, int num_new_samples,
-    int balance_mode, float tree_ratio, int dynamic_domain,
-    float dd_alpha, float dd_radius, float dd_min_radius,
-    int max_nodes, int max_path, int dim, int num_goals,
-    int mw0, int mw1, int mw2, int mw3
-) {
-    static cudaStream_t s_stream = nullptr;
-    static char* s_ws = nullptr;
-    static size_t s_ws_cap = 0;
-    static float* s_d_in = nullptr;
-    static size_t s_in_cap = 0;
-    static float* s_d_out = nullptr;
-    static float* s_h_out = nullptr;
-    static size_t s_out_cap = 0;
-    static int s_fast_cap = 0;
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    PrrtcCompactFfi, PrrtcCompactImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<ffi::ScratchAllocator>()
+        .Arg<ffi::Buffer<ffi::DataType::F32>>()   // packed inputs (see PrrtcPlannerImpl)
+        .Ret<ffi::Buffer<ffi::DataType::F32>>()   // out [batch, 16 + max_path * dim]
+        .Attr<int>("max_iterations").Attr<float>("step_size").Attr<int>("num_new_samples")
+        .Attr<int>("balance_mode").Attr<float>("tree_ratio").Attr<int>("dynamic_domain")
+        .Attr<float>("dd_alpha").Attr<float>("dd_radius").Attr<float>("dd_min_radius")
+        .Attr<int>("max_nodes").Attr<int>("granularity").Attr<int>("collision_mode")
+        .Attr<float>("collision_margin").Attr<int>("shortcut_rounds").Attr<int>("batch").Attr<int>("dim")
+        .Attr<int>("num_goals").Attr<int>("mw0").Attr<int>("mw1").Attr<int>("mw2").Attr<int>("mw3")
+        .Attr<int>("warps_per_problem").Attr<int>("heightmap").Attr<int>("sampler").Attr<int>("max_path")
+        .Attr<int>("constrained")
+);
 
-    if (!s_stream) {
-        cudaStreamCreateWithFlags(&s_stream, cudaStreamNonBlocking);
-        int dev = 0, sms = 0, per_sm = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, prrax_plan_fast_kernel, 32, 0);
-        s_fast_cap = std::max(1, sms * per_sm);
+// C entry (benchmarks, C/C++ callers; no JAX): host inputs in, host output out, synchronous.
+// Thread-safe: each host thread and device has its own stream, arena and pinned staging.
+// Returns 0, or a negative code: -1 allocation failed, -2 a launch or the run failed.
+struct PrraxDirectState {
+    cudaStream_t stream = nullptr;
+    PrraxArena arena;
+    float* h_out = nullptr; size_t h_out_cap = 0;
+    ~PrraxDirectState() { if (h_out) cudaFreeHost(h_out); if (stream) cudaStreamDestroy(stream); }
+};
+extern "C" __attribute__((visibility("default"))) int prrax_plan_direct(
+    const float* h_in, long long in_floats, float* h_out, long long out_floats,
+    const PrraxPlanSettings* settings, int max_path, int constrained) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -2;
+    thread_local std::unordered_map<int, std::unique_ptr<PrraxDirectState>> states;
+    auto& st = states[dev];
+    if (!st) {
+        st.reset(new PrraxDirectState());
+        if (cudaStreamCreateWithFlags(&st->stream, cudaStreamNonBlocking) != cudaSuccess) { st.reset(); return -2; }
     }
-
-    const int batch = 1;
-    const size_t n = static_cast<size_t>(max_nodes);
-    const size_t cfg_elems = (size_t)dim * n;
-    const size_t par_elems = n;
-    auto align16 = [](size_t x) -> size_t { return (x + 15u) & ~size_t(15u); };
-    const size_t off_ta_cfg = 0;
-    const size_t off_tb_cfg = align16(off_ta_cfg + sizeof(float) * cfg_elems);
-    const size_t off_ta_par = align16(off_tb_cfg + sizeof(float) * cfg_elems);
-    const size_t off_tb_par = align16(off_ta_par + sizeof(int) * par_elems);
-    const size_t off_radii  = align16(off_tb_par + sizeof(int) * par_elems);
-    const size_t off_meta_i = align16(off_radii  + sizeof(float) * (size_t)2 * n);
-    const size_t off_ints   = align16(off_meta_i + sizeof(int) * 10);
-    const size_t off_times  = align16(off_ints   + sizeof(int) * 2);
-    const size_t off_ktime  = align16(off_times  + sizeof(unsigned long long) * 2);
-    const size_t total_bytes = align16(off_ktime + sizeof(float));
-
-    if (total_bytes > s_ws_cap) {
-        if (s_ws) cudaFree(s_ws);
-        if (cudaMalloc(&s_ws, total_bytes) != cudaSuccess) { s_ws = nullptr; s_ws_cap = 0; return -1; }
-        s_ws_cap = total_bytes;
+    const size_t out_bytes = sizeof(float) * (size_t)out_floats, in_bytes = sizeof(float) * (size_t)in_floats;
+    if (out_bytes > st->h_out_cap) {
+        if (st->h_out) cudaFreeHost(st->h_out);
+        st->h_out_cap = 0;
+        if (cudaHostAlloc(&st->h_out, out_bytes, cudaHostAllocDefault) != cudaSuccess) { st->h_out = nullptr; return -1; }
+        st->h_out_cap = out_bytes;
     }
-    const size_t in_bytes = sizeof(float) * (size_t)in_floats;
-    if (in_bytes > s_in_cap) {
-        if (s_d_in) cudaFree(s_d_in);
-        if (cudaMalloc(&s_d_in, in_bytes) != cudaSuccess) { s_d_in = nullptr; s_in_cap = 0; return -2; }
-        s_in_cap = in_bytes;
+    st->arena.reset();
+    PrraxArena* prev_arena = prrax_arena_cur;
+    prrax_arena_cur = &st->arena;
+    cudaError_t e;
+    {
+        PrraxScratchScope scope;
+        float* d_in = static_cast<float*>(prrax_scratch(in_bytes));
+        float* d_out = static_cast<float*>(prrax_scratch(out_bytes));
+        if (!d_in || !d_out) { prrax_arena_cur = prev_arena; return -1; }
+        cudaMemcpyAsync(d_in, h_in, in_bytes, cudaMemcpyHostToDevice, st->stream);
+        e = prrax_plan_compact(st->stream, d_in, d_out, *settings, max_path, constrained);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(st->h_out, d_out, out_bytes, cudaMemcpyDeviceToHost, st->stream);
+        const cudaError_t es = cudaStreamSynchronize(st->stream);
+        if (e == cudaSuccess) e = es;
     }
-    const size_t out_bytes = sizeof(float) * (size_t)out_floats;
-    if (out_bytes > s_out_cap) {
-        if (s_d_out) cudaFree(s_d_out);
-        if (s_h_out) cudaFreeHost(s_h_out);
-        if (cudaMalloc(&s_d_out, out_bytes) != cudaSuccess) { s_d_out = nullptr; s_out_cap = 0; return -3; }
-        if (cudaHostAlloc(&s_h_out, out_bytes, cudaHostAllocDefault) != cudaSuccess) {
-            cudaFree(s_d_out); s_d_out = nullptr; s_h_out = nullptr; s_out_cap = 0; return -4;
-        }
-        s_out_cap = out_bytes;
-    }
-
-    cudaMemcpyAsync(s_d_in, h_in, in_bytes, cudaMemcpyHostToDevice, s_stream);
-
-    float* ta_cfg = reinterpret_cast<float*>(s_ws + off_ta_cfg);
-    float* tb_cfg = reinterpret_cast<float*>(s_ws + off_tb_cfg);
-    int*   ta_par = reinterpret_cast<int*>(s_ws + off_ta_par);
-    int*   tb_par = reinterpret_cast<int*>(s_ws + off_tb_par);
-    float* radii  = reinterpret_cast<float*>(s_ws + off_radii);
-    int*   meta_i = reinterpret_cast<int*>(s_ws + off_meta_i);
-    int*   ints   = reinterpret_cast<int*>(s_ws + off_ints);
-    unsigned long long* times = reinterpret_cast<unsigned long long*>(s_ws + off_times);
-    float* ktime  = reinterpret_cast<float*>(s_ws + off_ktime);
-
-    const float* in = s_d_in;
-    const float* starts_in = in; in += dim;
-    const float* goals_in  = in; in += num_goals * dim;
-    const float* min_in    = in; in += dim;
-    const float* max_in    = in; in += dim;
-    const float* w_sph     = in; in += mw0 * 4;
-    const float* w_cap     = in; in += mw1 * 7;
-    const float* w_box     = in; in += mw2 * 15;
-    const float* w_hs      = in; in += mw3 * 6;
-    const float* counts_in = in; in += 4;
-    const float* best_in   = in;
-
-    BatchLayout L;
-    L.ta_cfg = ta_cfg; L.tb_cfg = tb_cfg;
-    L.wps_a = nullptr; L.wps_b = nullptr; L.radii = radii;
-    L.cost = nullptr;
-    L.ta_par = ta_par; L.tb_par = tb_par;
-    L.sizes = meta_i; L.completed = meta_i + 2; L.iters = meta_i + 4;
-    L.conn = meta_i + 5; L.solved = meta_i + 8;
-    int* path_len = meta_i + 9;
-    L.work = ints; L.active = ints + 1;
-    L.t_start = times; L.t_end = times + 1;
-    L.starts = starts_in; L.goals = goals_in; L.cons = nullptr; L.best = best_in;
-    L.w_sph = w_sph; L.w_cap = w_cap; L.w_box = w_box; L.w_hs = w_hs;
-    L.counts = counts_in; L.heightmap = nullptr;
-    L.batch = batch; L.dim = dim; L.num_goals = num_goals; L.max_nodes = max_nodes; L.wps_size = 1;
-    L.max_w[0] = mw0; L.max_w[1] = mw1; L.max_w[2] = mw2; L.max_w[3] = mw3;
-
-    const int skip_par_clear = (max_nodes > 16384) ? 1 : 0;
-    if (skip_par_clear) {
-        cudaMemsetAsync(ta_par, 0xff, sizeof(int) * par_elems, s_stream);
-        cudaMemsetAsync(tb_par, 0xff, sizeof(int) * par_elems, s_stream);
-    }
-    prrax_init_batch_kernel<<<1, 256, 0, s_stream>>>(L, skip_par_clear);
-
-    const int fast_grid = std::min(num_new_samples, s_fast_cap);
-    const int meta_stride = 16 + max_path * dim;
-#ifdef PRRAX_STATS
-    unsigned long long* d_stats = prrax_stats_prepare(s_stream);
-#else
-    unsigned long long* d_stats = nullptr;
-#endif
-    const unsigned int call_seed = ++g_prrax_call_counter;
-    prrax_ev_begin(s_stream);
-    prrax_plan_fast_kernel<<<fast_grid, 32, 0, s_stream>>>(
-        L, min_in, max_in, nullptr, path_len, ktime, max_path,
-        max_iterations, step_size, num_new_samples, balance_mode, tree_ratio,
-        dynamic_domain, dd_alpha, dd_radius, dd_min_radius,
-        s_d_out, meta_stride, d_stats, call_seed);
-    prrax_ev_end(s_stream);
-
-    cudaMemcpyAsync(s_h_out, s_d_out, out_bytes, cudaMemcpyDeviceToHost, s_stream);
-    const cudaError_t e = cudaStreamSynchronize(s_stream);
-    if (e != cudaSuccess) return -5;
-    memcpy(h_out, s_h_out, out_bytes);
+    prrax_arena_cur = prev_arena;
+    if (e == cudaErrorMemoryAllocation) return -1;
+    if (e != cudaSuccess) return -2;
+    memcpy(h_out, st->h_out, out_bytes);
     return 0;
 }
 
-// Batch GPU kernel exposing the exact fast-path collision checker (prrtc_fkcc_warp + FastWorld)
+// Batch GPU kernel exposing the planner's warp collision checker (prrtc_fkcc_warp + FastWorld)
 // for million-config generality validation against mantis's full sphere_collision.
 __global__ void __launch_bounds__(32)
 prrax_fast_cc_batch_kernel(
@@ -3622,87 +3027,15 @@ prrax_fast_cc_batch_kernel(
     uint8_t* __restrict__ out_hit
 ) {
     constexpr int NQ = grim::robot::n_q;
-    constexpr int SMEM_MAX_SPH = 32;
-    constexpr int SMEM_MAX_CAP = 32;
-    constexpr int SMEM_MAX_BOX = 32;
-    constexpr int SMEM_MAX_HS  = 16;
-
     const int tid = threadIdx.x;
-    __shared__ float smem_sph[SMEM_MAX_SPH * 4];
-    __shared__ float smem_cap[SMEM_MAX_CAP * 8];
-    __shared__ float smem_box[SMEM_MAX_BOX * 15];
-    __shared__ float smem_hs[SMEM_MAX_HS * 6];
-    __shared__ float smem_dmin_sph[SMEM_MAX_SPH];
-    __shared__ float smem_dmin_cap[SMEM_MAX_CAP];
-    __shared__ float smem_dmin_box[SMEM_MAX_BOX];
-    __shared__ float smem_X[(prrax::n_fused_frames <= 16 ? (12 * (prrax::n_fused_frames + 1)) : 1)][32];
-
-    const bool sph_sm = (ns > 0 && ns <= SMEM_MAX_SPH);
-    const bool cap_sm = (nc > 0 && nc <= SMEM_MAX_CAP);
-    const bool box_sm = (nb > 0 && nb <= SMEM_MAX_BOX);
-    const bool hs_sm  = (nh > 0 && nh <= SMEM_MAX_HS);
-
-    if (sph_sm) {
-        for (int i = tid; i < ns * 4; i += 32) smem_sph[i] = g_sph[i];
-        __syncwarp();
-        if (tid < ns) {
-            const float* o = &smem_sph[tid * 4];
-            smem_dmin_sph[tid] = fmaxf(0.0f, sqrtf(o[0]*o[0] + o[1]*o[1] + o[2]*o[2]) - o[3] - 1e-5f);
-        }
-        __syncwarp();
-        if (tid == 0) for (int i = ns - 2; i >= 0; --i) smem_dmin_sph[i] = fminf(smem_dmin_sph[i], smem_dmin_sph[i + 1]);
-    }
-    if (cap_sm) {
-        if (tid < nc) {
-            const float* c = &g_cap[tid * 7];
-            float* dst = &smem_cap[tid * 8];
-            const float vx = c[3] - c[0], vy = c[4] - c[1], vz = c[5] - c[2];
-            const float len2 = vx * vx + vy * vy + vz * vz;
-            const float inv_l2 = (len2 > 1e-12f) ? (1.0f / len2) : 0.0f;
-            dst[0] = c[0]; dst[1] = c[1]; dst[2] = c[2];
-            dst[3] = vx;   dst[4] = vy;   dst[5] = vz;
-            dst[6] = inv_l2; dst[7] = c[6];
-            const float t = fmaxf(0.0f, fminf(1.0f, -(c[0]*vx + c[1]*vy + c[2]*vz) * inv_l2));
-            const float cx = c[0] + t * vx, cy = c[1] + t * vy, cz = c[2] + t * vz;
-            smem_dmin_cap[tid] = fmaxf(0.0f, sqrtf(cx*cx + cy*cy + cz*cz) - c[6] - 1e-5f);
-        }
-        __syncwarp();
-        if (tid == 0) for (int i = nc - 2; i >= 0; --i) smem_dmin_cap[i] = fminf(smem_dmin_cap[i], smem_dmin_cap[i + 1]);
-    }
-    if (box_sm) {
-        for (int i = tid; i < nb * 15; i += 32) smem_box[i] = g_box[i];
-        __syncwarp();
-        if (tid < nb) {
-            const float* b = &smem_box[tid * 15];
-            const float mq1 = fmaxf(fabsf(b[0]*b[3] + b[1]*b[4] + b[2]*b[5]) - b[12], 0.0f);
-            const float mq2 = fmaxf(fabsf(b[0]*b[6] + b[1]*b[7] + b[2]*b[8]) - b[13], 0.0f);
-            const float mq3 = fmaxf(fabsf(b[0]*b[9] + b[1]*b[10] + b[2]*b[11]) - b[14], 0.0f);
-            smem_dmin_box[tid] = fmaxf(0.0f, sqrtf(mq1*mq1 + mq2*mq2 + mq3*mq3) - 1e-5f);
-        }
-        __syncwarp();
-        if (tid == 0) for (int i = nb - 2; i >= 0; --i) smem_dmin_box[i] = fminf(smem_dmin_box[i], smem_dmin_box[i + 1]);
-    }
-    if (hs_sm) for (int i = tid; i < nh * 6; i += 32) smem_hs[i] = g_hs[i];
-    __syncwarp();
-
+    __shared__ FastWorldCache cache;
+    __shared__ float smem_X[PRRAX_FW_X_ROWS * 32];
     FastWorld fw;
-    fw.sph = sph_sm ? smem_sph : g_sph;
-    fw.cap = cap_sm ? smem_cap : g_cap;
-    fw.box = box_sm ? smem_box : g_box;
-    fw.hs  = hs_sm  ? smem_hs  : g_hs;
-    fw.dmin_sph = sph_sm ? smem_dmin_sph : nullptr;
-    fw.dmin_cap = cap_sm ? smem_dmin_cap : nullptr;
-    fw.dmin_box = box_sm ? smem_dmin_box : nullptr;
-    fw.ns = ns; fw.nc = nc; fw.nb = nb; fw.nh = nh;
-    fw.cap_precomp = cap_sm ? 1 : 0;
-    fw.use_masks = (ns <= 32 && nc <= 32 && nb <= 32 && nh <= 32) ? 1 : 0;
-    fw.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0 || prrax::n_ungated_self_pairs > 0)) ? 1 : 0;
-    fw.solved = nullptr;
-
+    fw_build(cache, fw, g_sph, ns, g_cap, nc, g_box, nb, g_hs, nh, nullptr);
     const int idx = blockIdx.x * 32 + tid;
     if (idx < n) {
         const float* q = qs + (size_t)idx * NQ;
-        const int rc = prrtc_fkcc_warp(q, fw, 1u << tid, &smem_X[0][tid]);
+        const int rc = prrtc_fkcc_warp(q, fw, 1u << tid, prrax::n_fused_frames <= 16 ? smem_X + tid : nullptr);
         out_hit[idx] = (rc != 0) ? 1 : 0;
     }
 }
@@ -3737,33 +3070,6 @@ extern "C" __attribute__((visibility("default"))) int prrax_fast_cc_batch(
     if (d_hs)  cudaFree(d_hs);
     return (err == cudaSuccess) ? 0 : -1;
 }
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    PrrtcFastFfi, PrrtcFastImpl,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Ctx<ffi::ScratchAllocator>()
-        .Arg<ffi::Buffer<ffi::DataType::F32>>()  // packed inputs (no constraints block)
-        .Ret<ffi::Buffer<ffi::DataType::F32>>()  // out_buf [batch, 16 + max_path * dim]
-        .Attr<int>("max_iterations")
-        .Attr<float>("step_size")
-        .Attr<int>("num_new_samples")
-        .Attr<int>("balance_mode")
-        .Attr<float>("tree_ratio")
-        .Attr<int>("dynamic_domain")
-        .Attr<float>("dd_alpha")
-        .Attr<float>("dd_radius")
-        .Attr<float>("dd_min_radius")
-        .Attr<int>("max_nodes")
-        .Attr<int>("max_path")
-        .Attr<int>("batch")
-        .Attr<int>("dim")
-        .Attr<int>("num_goals")
-        .Attr<int>("mw0")
-        .Attr<int>("mw1")
-        .Attr<int>("mw2")
-        .Attr<int>("mw3")
-);
 
 // Frame poses of this build's FK at configurations q [B, dim] -> T [B, n_frames, 7]. Checks a
 // traced build against the baked-table FK: ptxas has miscompiled large cricket2 traces before.

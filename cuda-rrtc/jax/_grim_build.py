@@ -26,7 +26,7 @@ import numpy as np
 
 CUDA_DIR = Path(__file__).resolve().parent.parent / "CUDA"
 _SOURCE = CUDA_DIR / "prrtc_planner"
-SYMBOLS = ("PrrtcPlannerFfi", "PrraxFkFfi", "PrraxTsrFfi", "PrraxCcFfi", "PrraxSimplifyFfi", "PrrtcFastFfi")
+SYMBOLS = ("PrrtcPlannerFfi", "PrraxFkFfi", "PrraxTsrFfi", "PrraxCcFfi", "PrraxSimplifyFfi", "PrrtcCompactFfi")
 # Baked tables above this go to global memory: __constant__ is 64 KB per module.
 _CONSTANT_BYTES = 48 * 1024
 
@@ -34,37 +34,59 @@ _CONSTANT_BYTES = 48 * 1024
 ROBOT_KEYS = ("sphere_link_idx", "sphere_local", "sphere_radius", "self_pairs",
               "coarse_sphere_link_idx", "coarse_sphere_local", "coarse_sphere_radius",
               "fine_link_offsets", "coarse_self_pairs", "self_pair_ranges", "sphere_world", "coarse_world")
-OPTIONAL_ROBOT_KEYS = ("ungated_self_pairs", "self_pair_bs_a", "self_pair_bs_b", "self_pair_has_tight",
+OPTIONAL_ROBOT_KEYS = ("self_pair_bs_a", "self_pair_bs_b", "self_pair_has_tight",
                        "sub_group_ranges", "sub_group_fine_ranges", "sub_group_bs")
 
 _cache: dict[str, tuple[str, ...]] = {}
-_so_by_fast_target: dict[str, Path] = {}
+_so_by_target: dict[str, Path] = {}   # planner target name -> its shared library
 _direct_fn_cache: dict[str, object] = {}
 
+# PrraxPlanSettings (prrtc_planner.cu), field for field: the C entry takes a pointer to one.
+_SETTINGS_FIELDS = (
+    ("max_iterations", "i"), ("step_size", "f"), ("num_new_samples", "i"), ("balance_mode", "i"),
+    ("tree_ratio", "f"), ("dynamic_domain", "i"), ("dd_alpha", "f"), ("dd_radius", "f"),
+    ("dd_min_radius", "f"), ("max_nodes", "i"), ("granularity", "i"), ("collision_mode", "i"),
+    ("collision_margin", "f"), ("shortcut_rounds", "i"), ("batch", "i"), ("dim", "i"),
+    ("num_goals", "i"), ("mw", "4i"), ("warps_per_problem", "i"), ("heightmap", "i"), ("fast_path", "i"),
+    ("sampler", "i"),
+)
 
-def direct_fast_fn(fast_target: str):
-    """Return the cached ctypes callable ``prrax_plan_fast_direct`` for a registered fast target."""
-    fn = _direct_fn_cache.get(fast_target)
-    if fn is not None:
-        return fn
-    so = _so_by_fast_target.get(fast_target)
-    if so is None:
-        return None
-    import ctypes
-    lib = ctypes.CDLL(str(so))
-    fn = lib.prrax_plan_fast_direct
-    fn.argtypes = [
-        ctypes.c_void_p, ctypes.c_int,
-        ctypes.c_void_p, ctypes.c_int,
-        ctypes.c_int, ctypes.c_float, ctypes.c_int,
-        ctypes.c_int, ctypes.c_float, ctypes.c_int,
-        ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ]
-    fn.restype = ctypes.c_int
-    _direct_fn_cache[fast_target] = fn
+
+def _direct_fn(target: str):
+    """``prrax_plan_direct`` of the library that registered planner target ``target``."""
+    fn = _direct_fn_cache.get(target)
+    if fn is None:
+        import ctypes
+        so = _so_by_target.get(target)
+        if so is None:
+            raise RuntimeError(f"no planner library registered for {target!r}")
+        fn = ctypes.CDLL(str(so)).prrax_plan_direct
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_longlong,
+                       ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        _direct_fn_cache[target] = fn
     return fn
+
+
+def plan_direct(target: str, inputs: np.ndarray, batch: int, dim: int, max_nodes: int, max_path: int,
+                constrained: int, settings: dict) -> np.ndarray:
+    """The planner through its C entry: packed ``inputs`` (PrrtcPlannerImpl's layout) in, the
+    compact output ``[batch, 16 + max_path * dim]`` out (synchronous)."""
+    import ctypes
+    vals = dict(settings, max_nodes=max_nodes, batch=batch, dim=dim, fast_path=0,
+                mw=[settings["mw0"], settings["mw1"], settings["mw2"], settings["mw3"]])
+    raw = bytearray()
+    for name, kind in _SETTINGS_FIELDS:
+        v = vals[name]
+        raw += (np.asarray(v, np.int32) if kind.endswith("i") else np.float32(v)).tobytes()
+    st = ctypes.create_string_buffer(bytes(raw), len(raw))
+    inputs = np.ascontiguousarray(inputs, np.float32)
+    out = np.empty((batch, 16 + max_path * dim), np.float32)
+    rc = _direct_fn(target)(inputs.ctypes.data, inputs.size, out.ctypes.data, out.size,
+                            ctypes.addressof(st), max_path, constrained)
+    if rc != 0:
+        raise RuntimeError(f"prrax_plan_direct failed ({'out of device memory' if rc == -1 else 'CUDA error'})")
+    return out
 
 
 def _table(space: str, ctype: str, name: str, values) -> str:
@@ -78,7 +100,6 @@ def prrax_header(ctx, ee_joints: tuple[int, ...] = (), edge=None) -> str:
     """``prrax_gen.cuh``: the sphere model of a collision context as compile-time tables, with
     prrax's mantis-traced kernels (sphere-frame FK; a TSR step per frame of ``ee_joints``)."""
     t = {k: np.asarray(ctx[k]) for k in ROBOT_KEYS}
-    t["ungated_self_pairs"] = np.asarray(ctx.get("ungated_self_pairs", np.zeros((0, 2), np.int32)), np.int32)
     t["self_pair_has_tight"] = np.asarray(ctx.get("self_pair_has_tight", np.zeros((len(t["coarse_self_pairs"]),), np.int32)), np.int32)
     t["self_pair_bs_a"] = np.asarray(ctx.get("self_pair_bs_a", np.zeros((0, 5), np.float32)), np.float32)
     t["self_pair_bs_b"] = np.asarray(ctx.get("self_pair_bs_b", np.zeros((0, 5), np.float32)), np.float32)
@@ -88,10 +109,10 @@ def prrax_header(ctx, ee_joints: tuple[int, ...] = (), edge=None) -> str:
     t["sub_group_bs"] = np.asarray(ctx.get("sub_group_bs", np.zeros((0, 5), np.float32)), np.float32)
     nbytes = sum(a.size * 4 for a in t.values())
     space = "__device__ __constant__" if nbytes <= _CONSTANT_BYTES else "__device__ const"
-    return ("#pragma once\nnamespace prrax {\n"
+    # PRRAX_GEN_VERSION: prrtc_planner.cu refuses a header from an older generator (missing tables).
+    return ("#pragma once\n#define PRRAX_GEN_VERSION 2\nnamespace prrax {\n"
             f"constexpr int n_spheres = {len(t['sphere_link_idx'])};\n"
             f"constexpr int n_self_pairs = {len(t['self_pairs'])};\n"
-            f"constexpr int n_ungated_self_pairs = {len(t['ungated_self_pairs'])};\n"
             f"constexpr int n_coarse = {n_coarse};\n"
             f"constexpr int n_coarse_self_pairs = {len(t['coarse_self_pairs'])};\n"
             f"constexpr int n_sub_groups = {len(t['sub_group_fine_ranges'])};\n"
@@ -100,7 +121,6 @@ def prrax_header(ctx, ee_joints: tuple[int, ...] = (), edge=None) -> str:
             + _table(space, "float", "kSphereLocal", t["sphere_local"])
             + _table(space, "float", "kSphereRadius", t["sphere_radius"])
             + _table(space, "int", "kSelfPairs", t["self_pairs"])
-            + _table(space, "int", "kUngatedSelfPairs", t["ungated_self_pairs"])
             + _table(space, "int", "kCoarseJoint", t["coarse_sphere_link_idx"])
             + _table(space, "float", "kCoarseLocal", t["coarse_sphere_local"])
             + _table(space, "float", "kCoarseRadius", t["coarse_sphere_radius"])
@@ -110,9 +130,21 @@ def prrax_header(ctx, ee_joints: tuple[int, ...] = (), edge=None) -> str:
             + _table(space, "int", "kSelfPairHasTight", t["self_pair_has_tight"])
             + _table(space, "int", "kSubGroupRanges", t["sub_group_ranges"])
             + _table(space, "int", "kSubGroupFineRanges", t["sub_group_fine_ranges"])
+            + _proof_bounds(ctx, space)
             + _table(space, "int", "kSphereWorld", t["sphere_world"])
             + _table(space, "int", "kCoarseWorld", t["coarse_world"])
             + "}  // namespace prrax\n" + _traced_spheres(ctx, t, space, tuple(ee_joints), edge))
+
+
+def _proof_bounds(ctx, space: str) -> str:
+    """The joint bounds the context's pair proofs hold for (``proof_bounds``; none: no proofs)."""
+    pb = ctx.get("proof_bounds")
+    if pb is None:
+        return ("constexpr bool proofs_pruned = false;\nconstexpr int n_proof_dims = 0;\n"
+                + _table(space, "float", "kProofLo", []) + _table(space, "float", "kProofHi", []))
+    lo, hi = (np.clip(np.asarray(b, np.float64), -3.0e38, 3.0e38) for b in pb)
+    return (f"constexpr bool proofs_pruned = true;\nconstexpr int n_proof_dims = {len(lo)};\n"
+            + _table(space, "float", "kProofLo", lo) + _table(space, "float", "kProofHi", hi))
 
 
 def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=None) -> str:
@@ -284,9 +316,8 @@ def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, e
     import os
     flags = (f"-DMAX_JOINTS={mr.n_joints}", f"-DMAX_ACT={max(mr.n_act, 6)}",
              f"-DMAX_EE={max(len(ee_joints), 1)}",
-             "-DGRIM_SOLVE_N_BUCKETS(X)=X(1)", f"-DPRRAX_SRC={_sources_hash()}")
-    if os.environ.get("PRRAX_STATS", "0") == "1":
-        flags += ("-DPRRAX_STATS=1",)
+             "-DGRIM_SOLVE_N_BUCKETS(X)=X(1)", f"-DPRRAX_SRC={_sources_hash()}",
+             f"-DCONFIG_DIM_MAX={max(16, mr.n_act)}")   # configuration buffers fit the robot
     if ctx.get("resolution") is not None:  # edge waypoints per unit of configuration distance (default 32)
         flags += (f"-DPRRAX_RESOLUTION={float(ctx['resolution'])}f",)
     key = hashlib.sha1("\x00".join((header, gen, *flags)).encode()).hexdigest()
@@ -294,7 +325,7 @@ def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, e
         so = _build.compile_kernel(str(_SOURCE), {"grim_robot_gen.cuh": header,
                                                   "prrax_gen.cuh": gen}, flags)
         names = _build.register(so, SYMBOLS)
-        _so_by_fast_target[names[5]] = Path(so)
+        _so_by_target[names[0]] = Path(so)
         if traced:
             _validate_fk(robot, mr.n_joints, names[1])
         _cache[key] = names

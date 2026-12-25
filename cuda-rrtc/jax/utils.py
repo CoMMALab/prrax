@@ -177,11 +177,14 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
     the world; the others only enter self-collision (e.g. static base spheres that touch the mounting surface).
     ``resolution``: edge waypoints per unit of configuration distance (a build option, default 32 = VAMP's
     per radian); prismatic robots in metres need more (e.g. 128: 8 mm, Anytime GTMP's 2D check spacing).
-    ``coarse_srdf_path``: optional path (or XML string) to a COARSE SRDF masking coarse link-pair checks;
-    build-time consistency guarantees masking can never hide an enabled fine sphere pair (any enabled fine
-    pairs under a masked coarse pair are checked directly ungated).
-    ``auto_coarse_srdf``: when True (default), derive provably non-colliding link/sphere pairs within joint
-    limits via conservative kinematic-chain interval/Lipschitz bounds (generic for any URDF).
+    ``coarse_srdf_path``: optional path (or XML string) to a COARSE SRDF. Every fine sphere pair is gated by
+    its link pair's coarse bounding spheres; a coarse pair is dropped only when none of its fine pairs can
+    collide (fine SRDF, or the proofs below), so an entry for a pair with live fine pairs changes nothing
+    (a warning lists such entries).
+    ``auto_coarse_srdf``: when True (default), drop link/sphere pairs proven unable to collide within the
+    robot's joint limits (conservative kinematic-chain interval/Lipschitz bounds; generic for any URDF).
+    The proofs hold only inside those limits: a plan that samples outside them (e.g. the default
+    [-pi, pi] bounds on a joint with tighter limits) uses the unpruned pair tables instead.
     """
     sphere_local_full = np.asarray(robot_coll.coll.pose.translation(), dtype=np.float32)
     sphere_radius_full = np.asarray(robot_coll.coll.radius, dtype=np.float32)
@@ -296,120 +299,92 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
 
     group_of_joint = {int(j): k for k, j in enumerate(coarse_sphere_link_idx)}
 
-    # --- Two-level self-collision with COARSE SRDF + build-time consistency rule ---
+    # --- Two-level self-collision: coarse link pairs gate their fine sphere pairs ---
     from ._self_collision import generate_coarse_srdf, parse_srdf_disabled_pairs
 
-    coarse_disabled: set[frozenset[str]] = set()
     provably_sep: dict[tuple[int, int], np.ndarray] = {}
     coarse_srdf_stats: dict[str, int] | None = None
     if auto_coarse_srdf:
         gen = generate_coarse_srdf(robot, robot_coll)
-        coarse_disabled |= gen["disabled_link_pairs"]
         provably_sep = gen["provably_separated_fine"]
         coarse_srdf_stats = gen["stats"]
-    if coarse_srdf_path is not None:
-        coarse_disabled |= parse_srdf_disabled_pairs(coarse_srdf_path)
 
-    # --- Self-collision pairs (fine), grouped by coarse link-pair with [start,end) ranges. ---
     flat_index = np.full((n_links, n_spheres_per_link), -1, dtype=np.int32)
     flat_index[valid] = new_index_of_old[: int(valid.sum())]  # raw (link, slot) -> NEW sorted fine index (attached spheres come last)
-
-    active_i = np.asarray(robot_coll.active_idx_i, dtype=np.int32)
-    active_j = np.asarray(robot_coll.active_idx_j, dtype=np.int32)
     link_names = list(robot.links.names)
-    self_pair_blocks = []
-    ungated_blocks = []
-    coarse_self_pairs = []
-    self_pair_ranges = []
-    self_pair_bs_a = []
-    self_pair_bs_b = []
-    self_pair_has_tight = []
-    cursor = 0
-    for li, lj in zip(active_i, active_j):
-        li, lj = int(li), int(lj)
-        a = flat_index[li]
-        b = flat_index[lj]
-        a = a[a >= 0]
-        b = b[b >= 0]
-        if a.size == 0 or b.size == 0:
-            continue
-        gi = group_of_joint.get(int(parent_joint_indices[li]), -1)
-        gj = group_of_joint.get(int(parent_joint_indices[lj]), -1)
-        if gi < 0 or gj < 0:
-            continue
-        # Remove only fine sphere pairs mathematically proven unable to collide within joint limits
-        prov = provably_sep.get((li, lj))
-        if prov is not None and prov.shape == (a.size, b.size):
-            keep_mask = ~prov
-            if not keep_mask.any():
-                # Every fine pair is provably separated => safe to mask coarse link pair
+
+    def pair_tables(prove: bool) -> dict[str, np.ndarray]:
+        """Fine self pairs grouped by coarse link pair ([start, end) ranges), each gated by the
+        coarse pair's bounding spheres. With ``prove``, fine pairs proven unable to collide within
+        the joint limits are dropped (and a link pair with none left)."""
+        blocks, coarse, ranges, bs_a, bs_b, tight = [], [], [], [], [], []
+        cursor = 0
+        for li, lj in zip(np.asarray(robot_coll.active_idx_i), np.asarray(robot_coll.active_idx_j)):
+            li, lj = int(li), int(lj)
+            a = flat_index[li][flat_index[li] >= 0]
+            b = flat_index[lj][flat_index[lj] >= 0]
+            if a.size == 0 or b.size == 0:
                 continue
-            ii, jj = np.nonzero(keep_mask)
-            block = np.stack([a[ii], b[jj]], axis=-1).astype(np.int32)
-        else:
-            block = np.stack(np.meshgrid(a, b, indexing="ij"), axis=-1).reshape(-1, 2).astype(np.int32)
+            gi = group_of_joint.get(int(parent_joint_indices[li]), -1)
+            gj = group_of_joint.get(int(parent_joint_indices[lj]), -1)
+            if gi < 0 or gj < 0:
+                continue
+            prov = provably_sep.get((li, lj)) if prove else None
+            if prov is not None and prov.shape == (a.size, b.size):
+                if prov.all():
+                    continue   # no pair between the links can touch: the coarse pair goes too
+                ii, jj = np.nonzero(~prov)
+                block = np.stack([a[ii], b[jj]], axis=-1).astype(np.int32)
+            else:
+                block = np.stack(np.meshgrid(a, b, indexing="ij"), axis=-1).reshape(-1, 2).astype(np.int32)
+            blocks.append(block)
+            coarse.append((gi, gj))
+            ranges.append((cursor, cursor + block.shape[0]))
+            cursor += block.shape[0]
+            # Tight bounding spheres around only this pair's remaining fine spheres
+            ua, ub = np.unique(block[:, 0]), np.unique(block[:, 1])
+            ca = 0.5 * (sphere_local[ua].min(axis=0) + sphere_local[ua].max(axis=0))
+            rad_a = float(np.max(np.linalg.norm(sphere_local[ua] - ca, axis=1) + sphere_radius[ua])) + 1e-5
+            cb = 0.5 * (sphere_local[ub].min(axis=0) + sphere_local[ub].max(axis=0))
+            rad_b = float(np.max(np.linalg.norm(sphere_local[ub] - cb, axis=1) + sphere_radius[ub])) + 1e-5
+            tight.append(int(rad_a < float(coarse_sphere_radius[gi]) - 1e-4
+                             or rad_b < float(coarse_sphere_radius[gj]) - 1e-4))
+            bs_a.append([float(coarse_sphere_link_idx[gi]), *map(float, ca), rad_a])
+            bs_b.append([float(coarse_sphere_link_idx[gj]), *map(float, cb), rad_b])
 
-        # Build-time consistency rule: a coarse link pair may be masked ONLY if every fine pair
-        # between those links is disabled; if masked in coarse SRDF while fine pairs remain enabled,
-        # those fine pairs MUST be checked directly (ungated).
-        if frozenset((link_names[li], link_names[lj])) in coarse_disabled:
-            ungated_blocks.append(block)
-            continue
+        def arr(x, width, dtype):
+            return np.asarray(x, dtype).reshape(-1, width) if x else np.zeros((0, width), dtype)
+        return {
+            "self_pairs": np.concatenate(blocks).astype(np.int32) if blocks else np.zeros((0, 2), np.int32),
+            "coarse_self_pairs": arr(coarse, 2, np.int32),
+            "self_pair_ranges": arr(ranges, 2, np.int32),
+            "self_pair_bs_a": arr(bs_a, 5, np.float32),
+            "self_pair_bs_b": arr(bs_b, 5, np.float32),
+            "self_pair_has_tight": np.asarray(tight, np.int32).reshape(-1),
+        }
 
-        self_pair_blocks.append(block)
-        coarse_self_pairs.append((gi, gj))
-        self_pair_ranges.append((cursor, cursor + block.shape[0]))
-        cursor += block.shape[0]
+    pruned = pair_tables(prove=True)
+    unpruned = pair_tables(prove=False) if provably_sep else pruned
 
-        # Tight per-pair bounding spheres enclosing only the active fine spheres in this link pair
-        ua = np.unique(block[:, 0])
-        ub = np.unique(block[:, 1])
-        la = sphere_local[ua]; ra = sphere_radius[ua]
-        lb = sphere_local[ub]; rb = sphere_radius[ub]
-        ca = 0.5 * (la.min(axis=0) + la.max(axis=0))
-        rad_a = float(np.max(np.linalg.norm(la - ca, axis=1) + ra)) + 1e-5
-        cb = 0.5 * (lb.min(axis=0) + lb.max(axis=0))
-        rad_b = float(np.max(np.linalg.norm(lb - cb, axis=1) + rb)) + 1e-5
-        tighter = (rad_a < float(coarse_sphere_radius[gi]) - 1e-4) or (rad_b < float(coarse_sphere_radius[gj]) - 1e-4)
-        self_pair_has_tight.append(1 if tighter else 0)
-        self_pair_bs_a.append([float(coarse_sphere_link_idx[gi]), float(ca[0]), float(ca[1]), float(ca[2]), rad_a])
-        self_pair_bs_b.append([float(coarse_sphere_link_idx[gj]), float(cb[0]), float(cb[1]), float(cb[2]), rad_b])
+    if coarse_srdf_path is not None:
+        # A coarse pair is only ever dropped when no fine pair under it can collide (fine SRDF
+        # or proof); a coarse SRDF entry for a pair with live fine pairs cannot hide them -- the
+        # coarse check then still gates them -- so such entries change nothing.
+        live = {frozenset((link_names[int(i)], link_names[int(j)]))
+                for i, j in zip(np.asarray(robot_coll.active_idx_i), np.asarray(robot_coll.active_idx_j))}
+        ignored = sorted(tuple(sorted(p)) for p in parse_srdf_disabled_pairs(coarse_srdf_path) & live)
+        if ignored:
+            import warnings
+            warnings.warn(f"coarse_srdf_path: {len(ignored)} link pair(s) still have fine pairs that can "
+                          f"collide and stay checked: {ignored[:5]}{' ...' if len(ignored) > 5 else ''}")
 
-    self_pairs = (
-        np.concatenate(self_pair_blocks, axis=0).astype(np.int32)
-        if self_pair_blocks
-        else np.zeros((0, 2), dtype=np.int32)
-    )
-    ungated_self_pairs = (
-        np.concatenate(ungated_blocks, axis=0).astype(np.int32)
-        if ungated_blocks
-        else np.zeros((0, 2), dtype=np.int32)
-    )
-    coarse_self_pairs = (
-        np.asarray(coarse_self_pairs, dtype=np.int32)
-        if coarse_self_pairs
-        else np.zeros((0, 2), dtype=np.int32)
-    )
-    self_pair_ranges = (
-        np.asarray(self_pair_ranges, dtype=np.int32)
-        if self_pair_ranges
-        else np.zeros((0, 2), dtype=np.int32)
-    )
-    self_pair_bs_a = (
-        np.asarray(self_pair_bs_a, dtype=np.float32)
-        if self_pair_bs_a
-        else np.zeros((0, 5), dtype=np.float32)
-    )
-    self_pair_bs_b = (
-        np.asarray(self_pair_bs_b, dtype=np.float32)
-        if self_pair_bs_b
-        else np.zeros((0, 5), dtype=np.float32)
-    )
-    self_pair_has_tight = (
-        np.asarray(self_pair_has_tight, dtype=np.int32)
-        if self_pair_has_tight
-        else np.zeros((0,), dtype=np.int32)
-    )
+    # The joint bounds the proofs hold for: the planner may use the pruned tables only while it
+    # samples (and projects) inside them. Continuous revolute joints (no finite limits) cover the
+    # whole circle, so any value is inside.
+    lim_lo = np.asarray(robot.joints.lower_limits, np.float64)
+    lim_hi = np.asarray(robot.joints.upper_limits, np.float64)
+    proof_bounds = (np.where(np.isfinite(lim_lo), lim_lo, -np.inf).astype(np.float32),
+                    np.where(np.isfinite(lim_hi), lim_hi, np.inf).astype(np.float32))
 
     world_geom = world_obstacles_to_exact(world_obstacles)
 
@@ -418,22 +393,20 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         "sphere_link_idx": sphere_link_idx,
         "sphere_local": sphere_local,
         "sphere_radius": sphere_radius,
-        "self_pairs": self_pairs,
-        "ungated_self_pairs": ungated_self_pairs,
+        **pruned,
         # Coarse→fine culling tensors (optional; planner falls back to a flat sweep if absent)
         "coarse_sphere_link_idx": coarse_sphere_link_idx,
         "coarse_sphere_local": coarse_sphere_local,
         "coarse_sphere_radius": coarse_sphere_radius,
         "fine_link_offsets": fine_link_offsets,
-        "coarse_self_pairs": coarse_self_pairs,
-        "self_pair_ranges": self_pair_ranges,
-        "self_pair_bs_a": self_pair_bs_a,
-        "self_pair_bs_b": self_pair_bs_b,
-        "self_pair_has_tight": self_pair_has_tight,
         "sub_group_ranges": sub_group_ranges,
         "sub_group_fine_ranges": sub_group_fine_ranges_arr,
         "sub_group_bs": sub_group_bs_arr,
         "coarse_srdf_stats": coarse_srdf_stats,
+        # Pair tables without the joint-limit proofs, and the bounds the proofs hold for
+        # (prrtc._for_bounds swaps the tables when a call samples outside them).
+        "unpruned_self_pairs": unpruned if unpruned is not pruned else None,
+        "proof_bounds": proof_bounds if unpruned is not pruned else None,
         "sphere_world": sphere_world,  # 0: self-collision only
         "resolution": resolution,      # None: the build default (32 per unit)
         "coarse_world": coarse_world,
