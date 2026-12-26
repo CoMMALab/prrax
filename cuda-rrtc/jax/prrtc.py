@@ -142,12 +142,24 @@ class TSRConstraint(NamedTuple):
     upper: np.ndarray         # (6,)
 
 
+def _unit_pose(T) -> np.ndarray:
+    """[qw, qx, qy, qz, x, y, z] with a unit quaternion. The traced projection (rotation matrix) and
+    the error check (quaternion product) treat a non-unit one differently: a norm off by 1e-5 let
+    waypoints through at 1.015x the tolerance."""
+    T = np.array(T, np.float64)
+    n = np.linalg.norm(T[:4])
+    if not n > 1e-6:
+        raise ValueError(f"pose quaternion {T[:4]} has no direction")
+    T[:4] /= n
+    return T.astype(np.float32)
+
+
 def make_tsr_constraint(robot, ee_link: str, reference, lower, upper,
                         offset=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)) -> TSRConstraint:
-    """A TSR constraint on link ``ee_link`` of a pyroffi ``robot``."""
+    """A TSR constraint on link ``ee_link`` of a pyroffi ``robot``. Quaternions are normalised."""
     link = list(robot.links.names).index(ee_link)
     return TSRConstraint(int(robot.links.parent_joint_indices[link]),
-                         np.asarray(offset, np.float32), np.asarray(reference, np.float32),
+                         _unit_pose(offset), _unit_pose(reference),
                          np.asarray(lower, np.float32), np.asarray(upper, np.float32))
 
 
