@@ -1,6 +1,6 @@
 """Trace and build prrax's planner for a robot, then validate and time its binary collision check.
 
-    python benchmark/trace_robot.py robot.urdf [--srdf robot.srdf] [--boxes 8] [--batch 262144]
+    python benchmarks/trace_robot.py robot.urdf [--srdf robot.srdf] [--boxes 8] [--batch 262144]
 
 The planner traces the robot through mantis and builds on first use anyway (cached per robot
 and sphere model); this prebuilds it and checks it. Random configurations are checked against

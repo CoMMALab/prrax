@@ -15,7 +15,7 @@ path is simplified. --visualize shows the first solved problem the way the page 
 in the page's palette, the constraint as a green slab, the end-effector path as copper spheres
 (red start, magenta goal), a label and the page's camera; the path is on a waypoint slider.
 
-If McVAMP's Python module is installed (pip install . in mcvamp/vamp), every problem is also solved
+If McVAMP's Python module is installed (pip install . in benchmarks/mcvamp/vamp), every problem is also solved
 by McVAMP with McVAMP's own settings (one CPU core) and the times are printed side by side;
 --no-mcvamp skips it.
 
@@ -38,13 +38,13 @@ import jax.numpy as jnp
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "benchmark"))
-sys.path.insert(0, str(ROOT / "mcvamp" / "experiments" / "python"))
+sys.path.insert(0, str(ROOT / "benchmarks"))
+sys.path.insert(0, str(ROOT / "benchmarks" / "mcvamp" / "experiments" / "python"))
 import benchmark_constrained as B  # noqa: E402
 import mcvamp_side  # noqa: E402
 
 P = B.PRRTC
-VAMP_PANDA = ROOT / "mcvamp" / "vamp" / "resources" / "panda"
+VAMP_PANDA = ROOT / "benchmarks" / "mcvamp" / "vamp" / "resources" / "panda"
 PAGE_LINE = Path(__file__).resolve().parent / "assets" / "mcvamp_page_line_scene.json"
 PAGE_PLANE_INDEX = 902
 # The page's constraint slabs (BoxMessage "constraint" in its recordings), in the TSR frame.
@@ -80,7 +80,7 @@ def main() -> None:
             method="OuterLM", descend_rate=1.0, max_iterations=15, emit_all_waypoints=True,
             perturbation_scale=0.1))
     elif not args.no_mcvamp:
-        print("McVAMP not installed (pip install . in mcvamp/vamp): prrax only", flush=True)
+        print("McVAMP not installed (pip install . in benchmarks/mcvamp/vamp): prrax only", flush=True)
 
     robot, coll = B.load_panda()
     base_ctx = B.make_context(robot, coll, maze=False)

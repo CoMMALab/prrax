@@ -8,7 +8,7 @@ compile-time, worlds padded with out-of-reach obstacles).
 One thread per waypoint, MBM worlds, random edges of the robot's step size at 32 waypoints/rad.
 Times are cudaEvent medians of the kernel alone; verdicts are cross-checked.
 
-    python benchmark/micro_edge_cc.py --robot panda
+    python benchmarks/micro_edge_cc.py --robot panda
 """
 
 from __future__ import annotations

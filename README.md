@@ -56,15 +56,16 @@ build per robot (`CUDA/prrtc_flat.cu`), made on first use. Differences from the 
 - shortcutting works on a graph of up to 128 knots taken along the trajectory, not only its nodes.
 
 Not supported: torque limits (check the result), TSR constraints, heightmaps.
-`benchmark/benchmark_flask.py` compares it with the geometric planner on MotionBenchMaker.
+`benchmarks/benchmark_flask.py` compares it with the geometric planner on MotionBenchMaker.
 
 ### Benchmark assets and baselines (optional)
 
 | What | Needed for | How |
 |---|---|---|
-| `mcvamp` checkout | tests, the constrained demos and `benchmark/benchmark_constrained.py` (McVAMP's problem sets, maze, Panda model); files only, no build | `git submodule update --init mcvamp` |
-| McVAMP Python module | live McVAMP comparison in `demos/demo_line_plane.py` and `demos/demo_maze.py`; without it they run prrax alone | `cd mcvamp/vamp && pip install . -C cmake.define.VAMP_ROBOTS="panda"` |
-| `pRRTC` checkout | nothing: the original CUDA pRRTC, for reference | `git submodule update --init pRRTC` |
+| `mcvamp` checkout | tests, the constrained demos and `benchmarks/benchmark_constrained.py` (McVAMP's problem sets, maze, Panda model); files only, no build | `git submodule update --init benchmarks/mcvamp` |
+| McVAMP Python module | live McVAMP comparison in `demos/demo_line_plane.py` and `demos/demo_maze.py`; without it they run prrax alone | `cd benchmarks/mcvamp/vamp && pip install . -C cmake.define.VAMP_ROBOTS="panda"` |
+| `pRRTC` checkout | nothing: the original CUDA pRRTC, for reference | `git submodule update --init benchmarks/pRRTC` |
+| OMPL's FLASK | `benchmarks/benchmark_flask_ompl.py`; needs CMake, Eigen and Boost (serialization) | `git submodule update --init benchmarks/ompl && benchmarks/ompl_flask/build.sh` |
 
 Demos and benchmarks also use `viser`, `trimesh`, `tqdm`, `pandas` and `loguru`:
 `pip install viser trimesh tqdm pandas loguru`.
@@ -93,11 +94,12 @@ With the McVAMP module installed, `demo_line_plane.py` and `demo_maze.py` also s
 ## Benchmarks
 
 ```bash
-python benchmark/evaluate_mbm.py                   # MotionBenchMaker problems (pyroffi resources)
-python benchmark/evaluate_mbm_batched.py           # the same, batched per problem set
-python benchmark/benchmark_constrained.py --problems plane [--mode mcvamp|cprrtc]   # needs the mcvamp checkout
-python benchmark/benchmark_collision_checkers.py   # the planner's collision checkers compared
-python benchmark/benchmark_flask.py                # kinodynamic (FLASK) against geometric, every trajectory checked
+python benchmarks/evaluate_mbm.py                   # MotionBenchMaker problems (pyroffi resources)
+python benchmarks/evaluate_mbm_batched.py           # the same, batched per problem set
+python benchmarks/benchmark_constrained.py --problems plane [--mode mcvamp|cprrtc]   # needs the mcvamp checkout
+python benchmarks/benchmark_collision_checkers.py   # the planner's collision checkers compared
+python benchmarks/benchmark_flask.py                # kinodynamic (FLASK) against geometric, every trajectory checked
+python benchmarks/benchmark_flask_ompl.py           # FLASK here (GPU) against OMPL's own (CPU), same worlds and limits
 ```
 
 Use `CUDA_VISIBLE_DEVICES` to pick a GPU and `XLA_PYTHON_CLIENT_PREALLOCATE=false` when sharing one.

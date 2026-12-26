@@ -1,6 +1,10 @@
 [submodule "mcvamp"]
-	path = mcvamp
+	path = benchmarks/mcvamp
 	url = https://github.com/commalab/mcvamp
 [submodule "pRRTC"]
-	path = pRRTC
+	path = benchmarks/pRRTC
 	url = https://github.com/commalab/pRRTC
+[submodule "ompl"]
+	path = benchmarks/ompl
+	url = https://github.com/ompl/ompl.git
+	shallow = true

@@ -1,5 +1,5 @@
 """McVAMP alongside the prrax demos, when McVAMP's Python module is installed (`pip install .` in
-mcvamp/vamp; plain VAMP has no constraints and is ignored). Plans like McVAMP's own scripts
+benchmarks/mcvamp/vamp; plain VAMP has no constraints and is ignored). Plans like McVAMP's own scripts
 (benchmark_common.run_suite, viser_dynamic_obstacle_avoid.py): rrtc with constraints, a fresh
 Halton sampler per problem, seeds projected first, then simplify. Runs on one CPU core.
 """

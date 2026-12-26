@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Constrained pRRTC on McVAMP's Panda benchmark problem sets.
 
-The problem sets and settings are McVAMP's (mcvamp/experiments/assets/problems/benchmark/,
+The problem sets and settings are McVAMP's (benchmarks/mcvamp/experiments/assets/problems/benchmark/,
 cpp/benchmark_line_plane.cc, cpp/benchmark_maze.cc):
 
     plane    1000 problems, end effector free in a plane, its own cuboids each
@@ -13,7 +13,7 @@ McVAMP's --results files (success, solve_time_ns, iterations, num_cuboid_obstacl
 on_manifold), so compare_mcvamp.py can join them; solve_time_ns is host wall time of the
 solve (kernel time is recorded too). path_cost is unsimplified (McVAMP reports simplified).
 
-    python benchmark/benchmark_constrained.py --problems plane [--keep-orientation] [--mode mcvamp|cprrtc]
+    python benchmarks/benchmark_constrained.py --problems plane [--keep-orientation] [--mode mcvamp|cprrtc]
                                     [--batch] [--limit N] [--results FILE]
 """
 
@@ -30,7 +30,7 @@ import jaxlie
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = ROOT / "mcvamp" / "experiments" / "assets"
+ASSETS = ROOT / "benchmarks" / "mcvamp" / "experiments" / "assets"
 PANDA = ROOT / "pyroffi" / "resources" / "panda"
 EE_LINK = "panda_grasptarget"
 

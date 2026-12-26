@@ -5,7 +5,7 @@ planner's binary check at 1 kHz; '>1mm': still in contact with the world shrunk 
 The geometric path is timed to follow it exactly: at rest at every corner, trapezoidal speed on every
 segment, under the same limits.
 
-    python benchmark/benchmark_flask.py [--per-env 100] [--rho RHO] [--range 1.0] [--shortcut 3]
+    python benchmarks/benchmark_flask.py [--per-env 100] [--rho RHO] [--range 1.0] [--shortcut 3]
 """
 
 from __future__ import annotations

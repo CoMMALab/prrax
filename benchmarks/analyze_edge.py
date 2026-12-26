@@ -5,7 +5,7 @@ traced for a robot with worlds padded to the largest of N MBM problems. No kerne
 tables of T_p, speedup, efficiency, p T_p cost and overheads per emittable layout, the batch
 model, and the layout to pick per batch size.
 
-    python benchmark/analyze_edge.py --robot panda --problems 100 [--exact-smem]
+    python benchmarks/analyze_edge.py --robot panda --problems 100 [--exact-smem]
 """
 
 from __future__ import annotations

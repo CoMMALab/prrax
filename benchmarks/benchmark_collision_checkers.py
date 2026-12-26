@@ -19,8 +19,8 @@ then ``--trials`` timed solves on the *same* start/goal/problem, and report wall
 time (host dispatch + GPU sync) and the pure GPU planner-kernel time.
 
 Usage:
-    python benchmark/benchmark_collision_checkers.py
-    python benchmark/benchmark_collision_checkers.py --vamp-problem bookshelf_tall --vamp-index 1 \
+    python benchmarks/benchmark_collision_checkers.py
+    python benchmarks/benchmark_collision_checkers.py --vamp-problem bookshelf_tall --vamp-index 1 \
         --trials 30 --max-iterations 5000 --collision-margin 0.02
 """
 

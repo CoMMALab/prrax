@@ -44,7 +44,7 @@ median wall ms (kernel ms), every path checked with `--validate` (0 invalid).
   connect tolerance match McVAMP's (|d| < 1e-3); they were deliberately not loosened.
 - One persistent kernel per call for the whole batch; 4 threads per edge waypoint (as pRRTC).
 - Checks: `test_constrained.py` (TSR error vs JAX reference, projection, valid paths),
-  `test_prrtc.py`, `benchmark/benchmark_constrained.py --validate` (every path independently checked on the
+  `test_prrtc.py`, `benchmarks/benchmark_constrained.py --validate` (every path independently checked on the
   manifold and collision-free: no invalid path in any final run), `compare_mcvamp.py`.
 
 ## Benchmarks (McVAMP's Panda sets; McVAMP = 1 core i7-13700K, prrax = 1 RTX A5000)
@@ -119,3 +119,20 @@ sets. Maze batches are held back by unsolved problems running the full budget an
 - `kernel_time_ms` = GPU time from setup to solve (setup, root projection, planning).
 - `nvidia-smi` reports "HW Power Brake Slowdown: Active" on all GPUs, but the braking counter is 0
   µs and clocks reach 1695 MHz under load; it did not affect results.
+
+## FLASK against OMPL's FLASK (Panda MotionBenchMaker)
+
+`benchmarks/benchmark_flask_ompl.py`, 2026-12-26, Jetson Thor: OMPL ac1e5f3 = 1 ARM core (4-wide NEON),
+prrax = the integrated GPU. 635 problems with free ends, one run each, 10 s limit for OMPL, position,
+velocity and acceleration limits. ms = whole call; duration = mean over problems both solved; touching =
+trajectories that touch an obstacle at 1 ms samples (none by over 1 mm). No trajectory broke a limit.
+
+| Setup | Planner | solved | median ms | mean | p95 | duration s | touching |
+|---|---|---|---|---|---|---|---|
+| same rho (56), checks 1/64 rad | OMPL | 633 | 6.3 | 235 | 956 | 5.64 | 1 |
+| | prrax | 635 | 3.9 | 6.2 | 16 | 2.34 | 38 |
+| own defaults (OMPL rho 5, 1/32 rad; prrax rho 900, 1/64) | OMPL | 635 | 4.2 | 70 | 400 | 10.79 | 5 |
+| | prrax | 635 | 3.8 | 6.5 | 20 | 1.76 | 15 |
+
+Medians are close; the mean gap comes from the hard problems (`cage`, same rho: median 290 against 9.5 ms).
+OMPL's range is its default: 1 s, prrax's step, solved 82 of a 96-problem subset in 2 s, the default 93.

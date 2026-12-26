@@ -5,7 +5,7 @@ configuration: the loop checkers (binary, binary_coarse) against collision_check
 kernel time (max over problems of the per-problem solve time: the launch's makespan), the
 per-problem median, and the host wall time of the call (after a warm-up call that also builds).
 
-    python benchmark/batch_edge_tiers.py --robot panda --problems 100
+    python benchmarks/batch_edge_tiers.py --robot panda --problems 100
 """
 
 from __future__ import annotations

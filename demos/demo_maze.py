@@ -8,7 +8,7 @@ the table plane (z = 0.04, tilt +-0.01 rad, yaw free: crispee's/VAMP's marker ma
 the rest of the current path is re-checked against it and, if blocked, cpRRTC replans from
 where the arm is. Playback is geometric, a fixed time per waypoint (no dynamics), at 60 fps.
 
-If McVAMP's Python module is installed (pip install . in mcvamp/vamp), each replan is also handed to
+If McVAMP's Python module is installed (pip install . in benchmarks/mcvamp/vamp), each replan is also handed to
 McVAMP (one CPU core, its own thread, so it never delays prrax) on McVAMP's own maze model: the
 plain Panda with its 10-sphere pen and its hand TSR (pen tip on the table), settings of
 viser_dynamic_obstacle_avoid.py. Its time is shown next to prrax's; --no-mcvamp skips it.
@@ -30,8 +30,8 @@ import jax.numpy as jnp
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "benchmark"))
-sys.path.insert(0, str(ROOT / "mcvamp" / "experiments" / "python"))
+sys.path.insert(0, str(ROOT / "benchmarks"))
+sys.path.insert(0, str(ROOT / "benchmarks" / "mcvamp" / "experiments" / "python"))
 import benchmark_constrained as B  # noqa: E402
 import mcvamp_side  # noqa: E402
 from viser_utils import setup_viser_with_robot  # noqa: E402
@@ -145,7 +145,7 @@ def main() -> None:
 
         threading.Thread(target=mcvamp_loop, daemon=True).start()
     elif not args.no_mcvamp:
-        print("McVAMP not installed (pip install . in mcvamp/vamp): prrax only")
+        print("McVAMP not installed (pip install . in benchmarks/mcvamp/vamp): prrax only")
 
     lock = threading.Lock()
     st = dict(traj=goals[:1], t=0.0, goal=1, q=goals[0])
