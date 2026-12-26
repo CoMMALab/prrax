@@ -107,3 +107,17 @@ def test_constrained() -> None:
     else:
         print(f"3. two constraints: skipped, problem 7's start/goal violate the orientation TSR ({err0})")
 
+
+
+def test_non_unit_reference_quaternion() -> None:
+    """A reference quaternion with a rounded (non-unit) norm must not split the projection from the
+    error check: what the projection accepts is within tolerance (McVAMP's plane problem 120)."""
+    robot, coll = B.load_panda()
+    p = B.load_problems("plane")[120]
+    con, ctx = B.tsr_constraint(robot, p["tsr"]), B.make_context(robot, coll, maze=False)
+    proj = B.PRRTC.ProjectionSettings(mode="cprrtc")
+    lo, hi = (np.asarray(x, np.float32) for x in (robot.joints.lower_limits, robot.joints.upper_limits))
+    q = np.random.default_rng(0).uniform(lo, hi, (65536, 7)).astype(np.float32)
+    _, q_proj, ok = B.PRRTC.constraint_error(ctx, [con], q, proj, lo, hi)
+    err = B.reference_error(robot, con, np.asarray(q_proj)[ok])
+    assert ok.sum() > 1000 and err.max() <= proj.tol * 1.001, err.max()   # float32 rounding only
