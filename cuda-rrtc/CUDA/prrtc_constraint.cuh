@@ -224,6 +224,25 @@ __device__ float tsr_error_all(const float* __restrict__ cp, const float* __rest
     return e2;
 }
 
+// Largest displacement (m) of a constraint's end-effector point between configurations a and b.
+__device__ __noinline__ float tip_motion(const float* __restrict__ cp, const float* a, const float* b)
+{
+    float Ta[R::n_frames * 7], Tb[R::n_frames * 7];
+    R::frame_poses(a, nullptr, Ta);
+    R::frame_poses(b, nullptr, Tb);
+    float m2 = 0.f;
+    for (int c = 0; c < static_cast<int>(cp[CONS_N]); ++c) {
+        const float* con = cp + PRRAX_CONS_HDR + c * PRRAX_CONS_STRIDE;
+        const int f = R::ee_joint(static_cast<int>(con[CON_EE])) * 7;
+        float Pa[7], Pb[7];
+        se3_compose(Ta + f, con + CON_RTE_INV, Pa);
+        se3_compose(Tb + f, con + CON_RTE_INV, Pb);
+        const float x = Pb[4] - Pa[4], y = Pb[5] - Pa[5], z = Pb[6] - Pa[6];
+        m2 = fmaxf(m2, x * x + y * y + z * z);
+    }
+    return sqrtf(m2);
+}
+
 __device__ __forceinline__ float sq_dist(const float* a, const float* b)
 {
     constexpr uint32_t N = R::n_q;

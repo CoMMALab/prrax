@@ -10,7 +10,8 @@
 // Validation (VAMP's order): each Hermite piece gets ceil(|control polygon| * PRRAX_RESOLUTION)
 // samples (the control polygon bounds the piece's length, so VAMP's resolution holds). Collision
 // (the planner's own binary check, lanes splitting the pairs): first a coarse pass, every
-// ceil(N / 16)-th sample along the whole curve -- most failures exit there -- then the rest. Only a
+// ceil(N / 16)-th sample along the whole curve -- most failures exit there -- then the rest; under a
+// TSR, then the curve between samples every PRRAX_EE_STEP_M of constrained-point motion. Only a
 // collision-free curve gets the TSR pass: PRRAX_SPLINE_OVERSAMPLE x denser, FK only, hinged error
 // within CONS_TOL.
 //
@@ -87,6 +88,7 @@ __global__ void prrax_spline_kernel(SplineJob J) {
         J.dense_len[p] = 0;
         if (J.n_knots) J.n_knots[p] = 0;   // written only for valid curves below
         status_sh = J.solved[p] == 1 && J.lens[p] >= 2 ? 1 : 0;
+        ctx.heightmap = nullptr;   // __shared__: no default initialiser runs
         ctx.world_spheres = J.w_sph + (size_t)p * J.max_w[0] * 4;
         ctx.world_capsules = J.w_cap + (size_t)p * J.max_w[1] * 7;
         ctx.world_boxes = J.w_box + (size_t)p * J.max_w[2] * 15;
@@ -218,6 +220,23 @@ __global__ void prrax_spline_kernel(SplineJob J) {
             __syncthreads();
             if (coll_sh) break;
         }
+        const bool coll_sh_uniform = coll_sh != 0;   // read between barriers: same on every thread
+        __syncthreads();
+        // collision between samples i - 1 and i, by tip motion (only checked, not output)
+        for (int i = 1 + tid / PRRAX_WP_LANES; !coll_sh_uniform && i < N; i += groups) {
+            if (*(volatile int*)&coll_sh) break;
+            float a[CONFIG_DIM_MAX], q[CONFIG_DIM_MAX];
+            at(static_cast<float>(i - 1), a);
+            const int k = at(static_cast<float>(i), q);
+            const int parts = prrax_curve_parts(a, q, k >= sk_sh ? cons_b : cons_a);
+            bool bad = false;
+            for (int s = 1; s < parts && !bad; ++s) {
+                const int ks = at(i - 1 + static_cast<float>(s) / parts, q);
+                bad = prrtc_config_in_collision(q, ks >= sk_sh ? ctx_b : ctx, lane);
+            }
+            if (bad) { atomicOr(&coll_sh, 1); break; }
+        }
+        __syncthreads();
         // TSR, PRRAX_SPLINE_OVERSAMPLE x denser (one thread per sub-sample, FK only)
         if (!coll_sh && (cons_a[CONS_N] > 0.f || cons_b[CONS_N] > 0.f)) {
             const int n_sub = (N - 1) * PRRAX_SPLINE_OVERSAMPLE + 1;

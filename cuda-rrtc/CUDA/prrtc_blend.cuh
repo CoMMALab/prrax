@@ -5,7 +5,7 @@
 // to both segments at A and C, so the path is C1 there (and only shorter: the blend lies inside
 // the corner's triangle). r starts at min(r_max, half of either adjacent segment), so neighbouring
 // blends never overlap. Each blend, its ends A and C included (in a TSR, MR. POP validated the
-// segment's projected substeps, not its straight chord), is sampled at VAMP resolution and at most PRRAX_BLEND_MAX_TURN rad of turning per piece
+// segment's projected substeps, not its straight chord), is sampled at VAMP resolution (checked every PRRAX_EE_STEP_M of tip motion too, under a TSR) and at most PRRAX_BLEND_MAX_TURN rad of turning per piece
 // (so the returned waypoints, read as a polyline, turn by <= ~2 deg per step) and every sample passes
 // the planner's binary collision check (lanes splitting the pairs) and the path's TSRs (hinged
 // error within CONS_TOL). A failing corner's radius is halved, up to PRRAX_BLEND_ROUNDS times; a
@@ -89,6 +89,7 @@ __global__ void prrax_blend_kernel(BlendJob J) {
     };
     if (tid == 0) {
         status_sh = 1;
+        ctx.heightmap = nullptr;   // __shared__: no default initialiser runs
         ctx.world_spheres = J.w_sph + (size_t)p * J.max_w[0] * 4;
         ctx.world_capsules = J.w_cap + (size_t)p * J.max_w[1] * 7;
         ctx.world_boxes = J.w_box + (size_t)p * J.max_w[2] * 15;
@@ -124,10 +125,17 @@ __global__ void prrax_blend_kernel(BlendJob J) {
             float A[CONFIG_DIM_MAX], C[CONFIG_DIM_MAX], q[CONFIG_DIM_MAX];
             const int n = blend_samples(R[k], corner(k, R[k], A, C));
             bool bad = false;
+            float prev[CONFIG_DIM_MAX];
             for (int s = 0; s <= n && !bad; ++s) {   // A and C too: in a TSR the input chord itself was never checked
                 blend_point(A, P + k * dim, C, static_cast<float>(s) / n, dim, q);
-                if (lane == 0 && tsr && prrax_cons::tsr_error_all(cons, q) > tol2) bad = true;
-                if (prrtc_config_in_collision(q, ctx, lane)) bad = true;
+                const int parts = s > 0 ? prrax_curve_parts(prev, q, cons) : 1;   // by tip motion, not output
+                for (int d = 0; d < dim; ++d) prev[d] = q[d];
+                for (int u = 1; u <= parts && !bad; ++u) {   // the cuts, then the sample itself
+                    if (u < parts) blend_point(A, P + k * dim, C, (s - 1 + static_cast<float>(u) / parts) / n, dim, q);
+                    else for (int d = 0; d < dim; ++d) q[d] = prev[d];
+                    if (lane == 0 && tsr && prrax_cons::tsr_error_all(cons, q) > tol2) bad = true;
+                    if (prrtc_config_in_collision(q, ctx, lane)) bad = true;
+                }
             }
             const int wl = tid & (WARP_SIZE - 1);   // this corner's lane group within the warp
             const unsigned mask = ((1u << PRRAX_WP_LANES) - 1u) << (wl / PRRAX_WP_LANES * PRRAX_WP_LANES);

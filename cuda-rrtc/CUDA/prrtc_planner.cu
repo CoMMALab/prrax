@@ -46,9 +46,8 @@ namespace ffi = xla::ffi;
 // Max constrained waypoints per edge (granularity); every one needs a thread (W <= blockDim.x).
 #define PRRAX_W_MAX PRRTC_BLOCK_THREADS_MAX
 static_assert(PRRAX_W_MAX <= PRRAX_CONS_W_MAX, "constrained_extend's per-waypoint buffer is smaller than PRRAX_W_MAX");
-// Gap sweeps also subdivide by tip motion (m per check): a joint step under 1 / PRRAX_RESOLUTION
-// rad had no interior check yet can move the tip several mm, so shortcuts grazed thin walls.
-// 2 mm matches the dense validity check the benchmarks score against (unified_scorer MAX_EE_STEP_M).
+// Constrained gaps are also subdivided by the motion of the TSR's constrained point (m per check):
+// a joint step under 1 / PRRAX_RESOLUTION rad can move the tip by centimetres past a thin wall.
 #ifndef PRRAX_EE_STEP_M
 #define PRRAX_EE_STEP_M 0.002f
 #endif
@@ -1057,7 +1056,7 @@ __device__ __noinline__ bool prrtc_config_in_collision(
 
 
 // VAMP's gap sweep (vamp planning/constraints/local_planner.hh, trace): the gap from the
-// previous waypoint to waypoint `slot` is swept in ceil(|gap| * resolution) substeps; for a
+// previous waypoint to waypoint `slot` is swept in prrtc_gap_substeps substeps; for a
 // constrained edge each substep is projected onto the manifold, must stay within twice the
 // substep length of the linear interpolant, and is collision-checked; the waypoint itself is
 // checked as is. resolution = the robot's VAMP resolution (PandaMarker: 32 per rad). True if
@@ -1074,36 +1073,46 @@ __device__ __noinline__ bool prrtc_config_in_collision(
 #ifndef PRRAX_SWEEP_LANES
 #define PRRAX_SWEEP_LANES 2
 #endif
+// Substeps of the gap prev -> wp (length `gap`), the one rule of every edge check (tree edges,
+// shortcuts; crispee's unified_scorer mirrors it): one per 1 / PRRAX_RESOLUTION rad of joint motion
+// and, under a TSR, one per PRRAX_EE_STEP_M of constrained-point motion, whichever is finer.
+// 0: a constrained gap needing more than PRRAX_GAP_MAX_SUB (the caller rejects it).
+__device__ __forceinline__ int prrtc_gap_substeps(const float* prev, const float* wp, float gap, const float* cons) {
+    int n = max(1, static_cast<int>(ceilf(gap * PRRAX_RESOLUTION)));
+    if (!cons) return min(PRRAX_GAP_MAX_SUB, n);
+    n = max(n, static_cast<int>(ceilf(prrax_cons::tip_motion(cons, prev, wp) / PRRAX_EE_STEP_M)));
+    return n > PRRAX_GAP_MAX_SUB ? 0 : n;
+}
+
 __device__ __noinline__ bool prrtc_gap_invalid(const float* prev, const float* wp, int dim,
                                                   const CollisionContext& ctx, int part, int lanes,
                                                   const float* cons, const float* lo, const float* hi) {
     float d2 = 0.f;
     for (int k = 0; k < dim; ++k) { const float e = wp[k] - prev[k]; d2 += e * e; }
     const float gap = sqrtf(d2);
-    float T0[grim::robot::n_frames * 7], T1[grim::robot::n_frames * 7];
-    grim::robot::frame_poses(prev, nullptr, T0);
-    grim::robot::frame_poses(wp, nullptr, T1);
-    const int tip_off = (grim::robot::n_frames - 1) * 7 + 4;
-    const float dx = T1[tip_off] - T0[tip_off];
-    const float dy = T1[tip_off + 1] - T0[tip_off + 1];
-    const float dz = T1[tip_off + 2] - T0[tip_off + 2];
-    const float ee_gap = sqrtf(dx * dx + dy * dy + dz * dz);
-    const int n_ee = static_cast<int>(ceilf(ee_gap / PRRAX_EE_STEP_M));
-    const int n = min(PRRAX_GAP_MAX_SUB, max(1, max(static_cast<int>(ceilf(gap * PRRAX_RESOLUTION)), n_ee)));
+    const int n = prrtc_gap_substeps(prev, wp, gap, cons);
+    if (n == 0) return true;
     const float max_drift2 = 4.f * (gap / n) * (gap / n);
     float x[CONFIG_DIM_MAX], lin[CONFIG_DIM_MAX];
     for (int s = 1; s < n; ++s) {
         const float t = static_cast<float>(s) / n;
         for (int k = 0; k < dim; ++k) x[k] = lin[k] = prev[k] + t * (wp[k] - prev[k]);
-        if (prrtc_config_in_collision(lin, ctx, part, lanes)) return true;
-        if (cons) {
+        if (cons) {   // the state on the manifold is checked, not the straight chord's
             if (!prrax_cons::tsr_project(cons, x, lo, hi)) return true;
             if (prrax_cons::sq_dist(x, lin) >= max_drift2) return true;
-            if (prrtc_config_in_collision(x, ctx, part, lanes)) return true;
         }
+        if (prrtc_config_in_collision(x, ctx, part, lanes)) return true;
     }
     for (int k = 0; k < dim; ++k) x[k] = wp[k];
     return prrtc_config_in_collision(x, ctx, part, lanes);
+}
+
+// Parts a curve's sample interval a -> b is cut into for its collision check: one per
+// PRRAX_EE_STEP_M of constrained-point motion under a TSR (the samples are already at
+// PRRAX_RESOLUTION). prrtc_spline.cuh / prrtc_blend.cuh evaluate the curve itself at the cuts.
+__device__ __forceinline__ int prrax_curve_parts(const float* a, const float* b, const float* cons) {
+    if (!(cons[CONS_N] > 0.f)) return 1;
+    return max(1, static_cast<int>(ceilf(prrax_cons::tip_motion(cons, a, b) / PRRAX_EE_STEP_M)));
 }
 
 // Cooperative SIMT coarse→fine edge check (Phase B, source-pRRTC style). The block's
@@ -1143,6 +1152,7 @@ __device__ __noinline__ void prrtc_edge_cc_cooperative(
 
     // Group g sweeps the gap from waypoint w-1 (base for w = 0) to waypoint w as
     // prrtc_gap_invalid does (VAMP's resolution): substeps s = 1..n, s = n the waypoint itself.
+    int last_w = -1, n = 1;
     for (int item = group; ; item += n_groups) {
         // Uniform early-out: lane 0 reads the shared flag, broadcasts to the group so all
         // lanes branch identically (keeps __syncwarp/__shfl well-formed).
@@ -1164,7 +1174,12 @@ __device__ __noinline__ void prrtc_edge_cc_cooperative(
         float d2 = 0.f;
         for (int d = 0; d < dim; ++d) { const float e = interp[d] - prev[d]; d2 += e * e; }
         const float gap = sqrtf(d2);
-        const int n = sweep ? min(PRRAX_GAP_MAX_SUB, max(1, static_cast<int>(ceilf(gap * PRRAX_RESOLUTION)))) : 1;
+        if (sweep && w != last_w) {   // once per gap, on lane 0
+            if (lane == 0) n = prrtc_gap_substeps(prev, interp, gap, cons);
+            n = __shfl_sync(group_mask, n, group_lane0);
+            last_w = w;
+        }
+        if (n == 0) { if (lane == 0) atomicOr(any_collision_sh, 1); break; }
         if (s > n) continue;   // group-uniform: past this gap's substeps
         int bad = 0;
         if (lane == 0) {
@@ -1535,7 +1550,8 @@ __device__ void plan_problem(
             if (tid < W) {
                 point(tid - 1, prev);
                 const float gap = sqrtf(prrax_cons::sq_dist(prev, x));
-                sweep_n_sh[tid] = min(PRRAX_GAP_MAX_SUB, max(1, static_cast<int>(ceilf(gap * PRRAX_RESOLUTION))));
+                sweep_n_sh[tid] = prrtc_gap_substeps(prev, x, gap, constrained ? cons_sh : nullptr);
+                bad |= sweep_n_sh[tid] == 0;
             }
             if (__syncthreads_or(bad)) {
                 if (tid == 0) any_collision_sh = 1;
