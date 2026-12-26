@@ -89,6 +89,7 @@ __global__ void prrax_spline_kernel(SplineJob J) {
         if (J.n_knots) J.n_knots[p] = 0;   // written only for valid curves below
         status_sh = J.solved[p] == 1 && J.lens[p] >= 2 ? 1 : 0;
         ctx.heightmap = nullptr;   // __shared__: no default initialiser runs
+        ctx.attached = prrax_attached(cons_a);
         ctx.world_spheres = J.w_sph + (size_t)p * J.max_w[0] * 4;
         ctx.world_capsules = J.w_cap + (size_t)p * J.max_w[1] * 7;
         ctx.world_boxes = J.w_box + (size_t)p * J.max_w[2] * 15;
@@ -96,7 +97,7 @@ __global__ void prrax_spline_kernel(SplineJob J) {
         const float* k = J.counts + p * 4;
         ctx.n_world_spheres = (int)k[0]; ctx.n_world_capsules = (int)k[1];
         ctx.n_world_boxes = (int)k[2]; ctx.n_world_halfspaces = (int)k[3];
-        ctx.enabled = (prrax::n_spheres > 0 && (k[0] > 0.f || k[1] > 0.f || k[2] > 0.f || k[3] > 0.f ||
+        ctx.enabled = (prrax::n_spheres > 0 && (k[0] > 0.f || k[1] > 0.f || k[2] > 0.f || k[3] > 0.f || ctx.attached ||
                                                 prrax::n_self_pairs > 0)) ? 1 : 0;
         ctx.collision_mode = J.collision_mode; ctx.collision_margin = J.collision_margin; ctx.solved = nullptr;
         // Side b shares side a's world arrays and differs only in its counts: the caller packs one
@@ -106,7 +107,8 @@ __global__ void prrax_spline_kernel(SplineJob J) {
             const float* kb = J.counts_b + p * 4;
             ctx_b.n_world_spheres = (int)kb[0]; ctx_b.n_world_capsules = (int)kb[1];
             ctx_b.n_world_boxes = (int)kb[2]; ctx_b.n_world_halfspaces = (int)kb[3];
-            ctx_b.enabled = (prrax::n_spheres > 0 && (kb[0] > 0.f || kb[1] > 0.f || kb[2] > 0.f || kb[3] > 0.f ||
+            ctx_b.attached = prrax_attached(cons_b);
+            ctx_b.enabled = (prrax::n_spheres > 0 && (kb[0] > 0.f || kb[1] > 0.f || kb[2] > 0.f || kb[3] > 0.f || ctx_b.attached ||
                                                       prrax::n_self_pairs > 0)) ? 1 : 0;
         }
         sk_sh = 1 << 30;   // the waypoint knot (one-sided: none, every piece on side a)

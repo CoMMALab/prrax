@@ -41,7 +41,14 @@
 #define PRRAX_CONS_MAX 4
 #define PRRAX_CONS_HDR 12
 #define PRRAX_CONS_STRIDE 28
-#define PRRAX_CONS_SIZE (PRRAX_CONS_HDR + PRRAX_CONS_MAX * PRRAX_CONS_STRIDE)
+// Objects held by the robot (prrtc.attach_objects), after the constraints: per slot the radius
+// (0: empty; slots fill in order), the holding frame's slot in prrax::fused_frames, the sphere's
+// centre in that frame, and the 64-bit mask of frame slots it may touch (the holding arm's end
+// effector) as four 16-bit words.
+#define PRRAX_ATT_MAX 2
+#define PRRAX_ATT_STRIDE 9
+#define PRRAX_ATT_OFF (PRRAX_CONS_HDR + PRRAX_CONS_MAX * PRRAX_CONS_STRIDE)
+#define PRRAX_CONS_SIZE (PRRAX_ATT_OFF + PRRAX_ATT_MAX * PRRAX_ATT_STRIDE)
 
 // Header slots.
 #define CONS_N 0           // number of constraints (0 = unconstrained)

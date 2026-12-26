@@ -127,8 +127,56 @@ def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -
 
 # --- Manifold constraints (CUDA/prrtc_constraint.cuh) ---------------------------------------
 _CONS_MAX, _CONS_HDR, _CONS_STRIDE = 4, 12, 28
-_CONS_SIZE = _CONS_HDR + _CONS_MAX * _CONS_STRIDE
+ATT_MAX, ATT_STRIDE = 2, 9
+_ATT_OFF = _CONS_HDR + _CONS_MAX * _CONS_STRIDE      # held objects (attach_objects) follow
+_CONS_SIZE = _ATT_OFF + ATT_MAX * ATT_STRIDE
 _PROJ_MODES = {"mcvamp": 0, "cprrtc": 1}
+
+
+def attach_objects(collision_context, attachments) -> dict:
+    """The context with the robot holding ``attachments`` (a pyroffi ``AttachmentSet``, at most
+    ``ATT_MAX`` active; empty or None: nothing held). As VAMP's ``Environment.attach``: per-call data
+    like the world, so picking up another object, or another grasp of it, compiles nothing.
+
+    Each object is its bounding sphere (``Attachment.bounding_sphere``), checked against the world,
+    the other held object and the whole robot except the end effector holding it: the links rigidly
+    joined to the parent link (their distance to the object never changes) and everything beyond them
+    (fingers), plus the attachment's ``ignored_link_indices``.
+    Remove the object from the world obstacles while it is held."""
+    robot = collision_context["robot"]
+    joint_of_link = np.asarray(robot.links.parent_joint_indices)
+    parent_joint = np.asarray(robot.joints.parent_indices)
+    fixed = ~np.asarray(robot.joints.twists).any(-1)
+    frames = sorted({int(j) for j in collision_context["sphere_link_idx"] if j >= 0})   # as _grim_build
+    slot = {j: s for s, j in enumerate(frames)}
+    if len(frames) >= 64:
+        raise ValueError(f"held objects need at most 63 sphere-carrying frames, the robot has {len(frames)}")
+
+    def root(j: int) -> int:       # the moving joint that carries frame j's rigid body
+        while j >= 0 and fixed[j]:
+            j = int(parent_joint[j])
+        return j
+
+    def carried_by(j: int, holder: int) -> bool:
+        while j >= 0 and j != holder:
+            j = int(parent_joint[j])
+        return j == holder
+
+    held = [a for a in (attachments or ()) if a.geom is not None and a.num_prims and bool(a.active)]
+    if len(held) > ATT_MAX:
+        raise ValueError(f"at most {ATT_MAX} held objects, got {len(held)}")
+    block = np.zeros((ATT_MAX, ATT_STRIDE), np.float32)
+    for row, a in zip(block, held):
+        holder = int(joint_of_link[a.parent_link_index])
+        if holder not in slot:
+            raise ValueError(f"{a.name!r}: its parent link moves with joint frame {holder}, which carries no "
+                             "collision sphere (or is the fixed base)")
+        centre, radius = a.bounding_sphere()
+        touch = {int(joint_of_link[i]) for i in a.ignored_link_indices}
+        mask = sum(1 << s for j, s in slot.items() if j in touch or carried_by(j, root(holder)))
+        mask |= (-1 in touch) << len(frames)          # the base's slot
+        row[:] = [radius, slot[holder], *centre, *((mask >> 16 * w) & 0xffff for w in range(4))]
+    return {**collision_context, "attached": block if held else None}
 
 
 class TSRConstraint(NamedTuple):
@@ -232,8 +280,10 @@ def config_in_collision(collision_context, q, constraints: list[TSRConstraint] =
     mode = _resolve_collision_mode(collision_checker)
     if hm is not None and mode == 4:
         raise ValueError("heightmap worlds are checked by binary / differentiable / binary_coarse(_coop), not traced_edge")
+    att = collision_context.get("attached")
     hit = jax.ffi.ffi_call(name, jax.ShapeDtypeStruct((q.shape[0],), jnp.int32))(
-        q, *worlds[:4], worlds[4].astype(np.float32), _NO_HEIGHTMAP if hm is None else hm, mode=np.int32(mode))
+        q, *worlds[:4], worlds[4].astype(np.float32), _NO_HEIGHTMAP if hm is None else hm,
+        np.zeros((ATT_MAX, ATT_STRIDE), np.float32) if att is None else att, mode=np.int32(mode))
     return np.asarray(hit).astype(bool)
 
 
@@ -416,6 +466,11 @@ def _solve(
     min_vals = np.asarray(-np.pi * np.ones(dim) if min_vals is None else min_vals, np.float32)
     max_vals = np.asarray(np.pi * np.ones(dim) if max_vals is None else max_vals, np.float32)
     packed = np.stack([_pack_constraints(list(c), ee, projection) for c in constraints])
+    for row, c in zip(packed, contexts):
+        if c.get("attached") is not None:
+            if collision_mode == 4:
+                raise ValueError("held objects are not checked by traced_edge")
+            row[_ATT_OFF:] = c["attached"].ravel()
     wps = int(max_nodes) * (int(granularity) - 1) * dim if any(constraints) else 1
     settings = dict(
         max_iterations=int(max_iterations), step_size=float(step_size),

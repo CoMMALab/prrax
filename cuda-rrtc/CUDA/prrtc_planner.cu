@@ -266,6 +266,7 @@ struct CollisionContext {
     // Heightmap block (nullptr: none): [has, rows, cols, cx, cy, cz, dx, dy, height_scale] then the
     // heights [rows, cols] (row r along +y, column c along +x, grid centred on (cx, cy), base at cz).
     const float* heightmap = nullptr;
+    const float* attached = nullptr;   // [PRRAX_ATT_MAX, PRRAX_ATT_STRIDE] held objects, nullptr: none
     int enabled;
     // Collision-checker selection:
     //   0 = binary       — pRRTC-style early-exit boolean check on mantis's traced FK
@@ -470,6 +471,7 @@ struct FastWorld {
     int use_masks;          // 1: ns,nc,nb,nh <= 32
     int enabled;
     const int* solved;
+    const float* attached = nullptr;   // held objects (CollisionContext::attached)
 };
 
 __device__ __forceinline__ bool fw_sphere_hit(const float* obs, float sx, float sy, float sz, float rr) {
@@ -588,6 +590,51 @@ __device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mas
     return __shfl_sync(lane_mask, s, 0) != 0;
 }
 
+// The held objects of a problem's constraint block, or nullptr.
+__device__ __forceinline__ const float* prrax_attached(const float* cons) {
+    return cons[PRRAX_ATT_OFF] > 0.f ? cons + PRRAX_ATT_OFF : nullptr;
+}
+
+__device__ __forceinline__ bool prrtc_sphere_vs_world(const CollisionContext& ctx, float sx, float sy, float sz, float rr);
+__device__ __forceinline__ bool att_vs_world(const CollisionContext& w, const float* p, float r) {
+    return prrtc_sphere_vs_world(w, p[0], p[1], p[2], r);
+}
+__device__ __forceinline__ bool att_vs_world(const FastWorld& w, const float* p, float r) {
+    return fw_sphere_vs_all(w, p[0], p[1], p[2], r);
+}
+
+// Held objects, one bounding sphere each, posed by the holding frame at run time (as VAMP's
+// fkcc_attach and cuRobo's attached_object link do): each against the world, every robot sphere
+// outside the frames it may touch (coarse -> fine), and the other held object. Nothing about them
+// is baked, so a new object or grasp needs no build. X: prrax::fused_frames at `stride`.
+template <class World>
+__device__ __noinline__ bool prrtc_attached_hit(const float* att, const float* X, int stride, const World& w) {
+    float c[PRRAX_ATT_MAX][3];
+    for (int a = 0; a < PRRAX_ATT_MAX; ++a) {
+        const float* s = att + a * PRRAX_ATT_STRIDE;
+        const float r = s[0];
+        if (r <= 0.f) break;
+        prrax::fused_point(X, s + 1, c[a], stride);
+        if (att_vs_world(w, c[a], r)) return true;
+        for (int b = 0; b < a; ++b)
+            if (sphere_sphere_dist(c[a][0], c[a][1], c[a][2], r, c[b][0], c[b][1], c[b][2],
+                                   att[b * PRRAX_ATT_STRIDE]) <= 0.f) return true;
+        for (int k = 0; k < prrax::n_coarse; ++k) {
+            const int slot = static_cast<int>(prrax::kFusedCoarse[5 * k]);
+            if ((static_cast<int>(s[5 + (slot >> 4)]) >> (slot & 15)) & 1) continue;   // the end effector
+            float p[3];
+            prrax::fused_coarse_centre(X, k, p, stride);
+            if (sphere_sphere_dist(c[a][0], c[a][1], c[a][2], r, p[0], p[1], p[2], prrax::kCoarseRadius[k]) > 0.f) continue;
+            for (int i = prrax::kFineOffsets[k]; i < prrax::kFineOffsets[k + 1]; ++i) {
+                prrax::fused_centre(X, i, p, stride);
+                if (sphere_sphere_dist(c[a][0], c[a][1], c[a][2], r, p[0], p[1], p[2], prrax::kSphereRadius[i]) <= 0.f)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Warp-cooperative tip-to-root coarse->fine binary collision check (1 thread per waypoint).
 // All lanes in `lane_mask` enter together; returns 0 (free), 1 (env hit), 2 (self hit), 3 (aborted).
 // SMEM_X: the frames go to this lane's column of a shared [12 * (n_fused_frames + 1)][32] buffer
@@ -604,6 +651,7 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(
     constexpr int X_STRIDE = SMEM_X ? 32 : 1;
     prrax::fused_frames(cfg, X, X_STRIDE);
     if (fw.solved && warp_solved(fw.solved, lane_mask)) return 3;
+    if (fw.attached && __any_sync(lane_mask, prrtc_attached_hit(fw.attached, X, X_STRIDE, fw))) return 1;
 
     if constexpr (prrax::coarse_enabled) {
         for (int k = prrax::n_coarse - 1; k >= 0; --k) {
@@ -890,6 +938,7 @@ __device__ void fw_build(FastWorldCache& c, FastWorld& fw, const float* g_sph, i
     fw.use_masks = (ns <= 32 && nc <= 32 && nb <= 32 && nh <= 32) ? 1 : 0;
     fw.enabled = (prrax::n_spheres > 0 && (ns > 0 || nc > 0 || nb > 0 || nh > 0 || prrax::n_self_pairs > 0)) ? 1 : 0;
     fw.solved = solved;
+    fw.attached = nullptr;   // the caller's (with fw.enabled)
 }
 // Shared FK scratch of the warp checker (warp 0; lane-strided), when the frames are few enough.
 #define PRRAX_FW_X_ROWS (prrax::n_fused_frames <= 16 ? 12 * (prrax::n_fused_frames + 1) : 1)
@@ -1013,6 +1062,7 @@ __device__ __noinline__ bool prrtc_fused_in_collision(const float* cfg, const Co
                                                          int first, int stride) {
     float X[12 * (prrax::n_fused_frames + 1)];
     prrax::fused_frames(cfg, X);
+    if (ctx.attached && first == 0 && prrtc_attached_hit(ctx.attached, X, 1, ctx)) return true;
     for (int rs = first; rs < prrax::n_spheres; rs += stride) {
         if (check_aborted(ctx, rs)) return true;
         if (!prrax::kSphereWorld[rs]) continue;  // self-collision only (e.g. static base spheres)
@@ -1046,9 +1096,15 @@ __device__ __noinline__ bool prrtc_config_in_collision(
     if (coarse) {
         float X[12 * (prrax::n_fused_frames + 1)];
         prrax::fused_frames(cfg, X);
+        if (ctx.attached && first == 0 && prrtc_attached_hit(ctx.attached, X, 1, ctx)) return true;
         return prrtc_config_in_collision_binary_coarse(ctx, X, first, stride);
     }
 
+    if (ctx.attached && part <= 0) {
+        float X[12 * (prrax::n_fused_frames + 1)];
+        prrax::fused_frames(cfg, X);
+        if (prrtc_attached_hit(ctx.attached, X, 1, ctx)) return true;
+    }
     float T_world[grim::robot::n_frames * 7];
     grim::robot::frame_poses(cfg, nullptr, T_world);
     return part <= 0 && prrtc_config_in_collision_differentiable(ctx, T_world);
@@ -1209,7 +1265,7 @@ __device__ __noinline__ void prrtc_edge_cc_cooperative(
             dirty |= __shfl_xor_sync(group_mask, dirty, off);
 
         // Fine world refine: lanes split the fine spheres of dirty groups, warp early-out.
-        bool hit = false;
+        bool hit = ctx.attached && __any_sync(group_mask, lane == 0 && prrtc_attached_hit(ctx.attached, myT, 1, ctx));
         for (int k = 0; k < prrax::n_coarse; ++k) {
             if (!((dirty >> k) & 1ull)) continue;
             const int s = prrax::kFineOffsets[k];
@@ -1358,7 +1414,7 @@ __device__ void plan_problem(
         ctx_sh.n_world_halfspaces = static_cast<int>(world_counts[3]);
         ctx_sh.enabled = (prrax::n_spheres > 0 &&
             (world_counts[0] > 0.f || world_counts[1] > 0.f || world_counts[2] > 0.f || world_counts[3] > 0.f ||
-             has_heightmap(ctx_in.heightmap) || prrax::n_self_pairs > 0)) ? 1 : 0;
+             has_heightmap(ctx_in.heightmap) || ctx_in.attached || prrax::n_self_pairs > 0)) ? 1 : 0;
     }
     __syncthreads();
     const CollisionContext& collision_ctx = ctx_sh;
@@ -2179,6 +2235,8 @@ __global__ void prrax_plan_batch_kernel(
                      L.w_cap + (size_t)p * L.max_w[1] * 7, static_cast<int>(c[1]),
                      L.w_box + (size_t)p * L.max_w[2] * 15, static_cast<int>(c[2]),
                      L.w_hs + (size_t)p * L.max_w[3] * 6, static_cast<int>(c[3]), L.solved + p);
+            fw.attached = prrax_attached(L.cons + p * PRRAX_CONS_SIZE);
+            if (fw.attached) fw.enabled = 1;
         }
         CollisionContext ctx;
         ctx.world_spheres = L.w_sph + (size_t)p * L.max_w[0] * 4;
@@ -2186,6 +2244,7 @@ __global__ void prrax_plan_batch_kernel(
         ctx.world_boxes = L.w_box + (size_t)p * L.max_w[2] * 15;
         ctx.world_halfspaces = L.w_hs + (size_t)p * L.max_w[3] * 6;
         ctx.heightmap = L.heightmap;
+        ctx.attached = prrax_attached(L.cons + p * PRRAX_CONS_SIZE);
         ctx.collision_mode = collision_mode;
         ctx.collision_margin = collision_margin;
         ctx.solved = L.solved + p;
@@ -2314,12 +2373,13 @@ __global__ void prrax_shortcut_batch_kernel(
         ctx_sh.world_boxes = L.w_box + (size_t)p * L.max_w[2] * 15;
         ctx_sh.world_halfspaces = L.w_hs + (size_t)p * L.max_w[3] * 6;
         ctx_sh.heightmap = L.heightmap;
+        ctx_sh.attached = prrax_attached(L.cons + p * PRRAX_CONS_SIZE);
         ctx_sh.n_world_spheres = static_cast<int>(c[0]);
         ctx_sh.n_world_capsules = static_cast<int>(c[1]);
         ctx_sh.n_world_boxes = static_cast<int>(c[2]);
         ctx_sh.n_world_halfspaces = static_cast<int>(c[3]);
         ctx_sh.enabled = (prrax::n_spheres > 0 &&
-            (c[0] > 0.f || c[1] > 0.f || c[2] > 0.f || c[3] > 0.f || has_heightmap(L.heightmap) || prrax::n_self_pairs > 0)) ? 1 : 0;
+            (c[0] > 0.f || c[1] > 0.f || c[2] > 0.f || c[3] > 0.f || has_heightmap(L.heightmap) || ctx_sh.attached || prrax::n_self_pairs > 0)) ? 1 : 0;
         ctx_sh.collision_mode = collision_mode;
         ctx_sh.collision_margin = collision_margin;
         ctx_sh.solved = &zero_sh;   // never aborts: the problem is already solved
@@ -3163,7 +3223,7 @@ __device__ int g_never_solved = 0;
 __global__ void prrax_cc_kernel(const float* __restrict__ q, const float* __restrict__ w_sph,
                                 const float* __restrict__ w_cap, const float* __restrict__ w_box,
                                 const float* __restrict__ w_hs, const float* __restrict__ counts,
-                                const float* __restrict__ hm,
+                                const float* __restrict__ hm, const float* __restrict__ att,
                                 int* __restrict__ hit, int batch, int dim, int mode) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= batch) return;
@@ -3172,8 +3232,9 @@ __global__ void prrax_cc_kernel(const float* __restrict__ q, const float* __rest
     ctx.n_world_spheres = static_cast<int>(counts[0]); ctx.n_world_capsules = static_cast<int>(counts[1]);
     ctx.n_world_boxes = static_cast<int>(counts[2]); ctx.n_world_halfspaces = static_cast<int>(counts[3]);
     ctx.heightmap = hm;
+    ctx.attached = att[0] > 0.f ? att : nullptr;
     ctx.enabled = (prrax::n_spheres > 0 && (counts[0] > 0.f || counts[1] > 0.f || counts[2] > 0.f ||
-                   counts[3] > 0.f || has_heightmap(hm) || prrax::n_self_pairs > 0)) ? 1 : 0;
+                   counts[3] > 0.f || has_heightmap(hm) || ctx.attached || prrax::n_self_pairs > 0)) ? 1 : 0;
     ctx.collision_mode = mode; ctx.collision_margin = 0.f; ctx.solved = &g_never_solved;
     float x[CONFIG_DIM_MAX];
     for (int k = 0; k < dim; ++k) x[k] = q[b * dim + k];
@@ -3184,12 +3245,13 @@ static ffi::Error PrraxCcImpl(cudaStream_t stream, ffi::Buffer<ffi::DataType::F3
                               ffi::Buffer<ffi::DataType::F32> w_sph, ffi::Buffer<ffi::DataType::F32> w_cap,
                               ffi::Buffer<ffi::DataType::F32> w_box, ffi::Buffer<ffi::DataType::F32> w_hs,
                               ffi::Buffer<ffi::DataType::F32> counts, ffi::Buffer<ffi::DataType::F32> hm,
+                              ffi::Buffer<ffi::DataType::F32> att,
                               ffi::Result<ffi::Buffer<ffi::DataType::S32>> hit, int mode) {
     const int batch = static_cast<int>(q.dimensions()[0]);
     const int dim = static_cast<int>(q.dimensions()[1]);
     prrax_cc_kernel<<<(batch + 63) / 64, 64, 0, stream>>>(
         q.typed_data(), w_sph.typed_data(), w_cap.typed_data(), w_box.typed_data(), w_hs.typed_data(),
-        counts.typed_data(), hm.typed_data(), hit->typed_data(), batch, dim, mode);
+        counts.typed_data(), hm.typed_data(), att.typed_data(), hit->typed_data(), batch, dim, mode);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? ffi::Error::Success() : ffi::Error(ffi::ErrorCode::kInternal, cudaGetErrorString(e));
 }
@@ -3205,6 +3267,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::Buffer<ffi::DataType::F32>>()   // halfspaces [1, mw3, 6]
         .Arg<ffi::Buffer<ffi::DataType::F32>>()   // counts [1, 4]
         .Arg<ffi::Buffer<ffi::DataType::F32>>()   // heightmap block (9 zeros: none)
+        .Arg<ffi::Buffer<ffi::DataType::F32>>()   // held objects [PRRAX_ATT_MAX, PRRAX_ATT_STRIDE] (zeros: none)
         .Ret<ffi::Buffer<ffi::DataType::S32>>()   // hit [B]
         .Attr<int>("mode")
 );

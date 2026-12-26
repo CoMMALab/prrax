@@ -24,6 +24,17 @@ pip install -e ".[test]"                              # the `prrax` package (sou
 from prrax.jax import prrtc_plan, prrtc_plan_batch
 ```
 
+### Held objects
+
+```python
+from prrax.jax import attach_objects
+ctx = attach_objects(ctx, attachments)   # a pyroffi AttachmentSet; None: nothing held
+```
+
+Each held object is one enclosing sphere, passed per call like the world: a new object or grasp compiles
+nothing. It is checked against the world and the whole robot except the end effector holding it. Drop the
+object from the world obstacles while it is held.
+
 ### Benchmark assets and baselines (optional)
 
 | What | Needed for | How |
