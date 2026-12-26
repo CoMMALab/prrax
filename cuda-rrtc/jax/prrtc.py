@@ -94,18 +94,18 @@ def _resolve_collision_mode(collision_checker: str) -> int:
 _targets: dict[str, tuple[str, ...]] = {}
 
 
-def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -> tuple[str, ...]:
-    """The build ``(planner, fk, tsr, cc, simplify, fast)`` for a context's robot and sphere
+def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None, flat=False) -> tuple[str, ...]:
+    """The build ``(planner, fk, tsr, cc, simplify, fast)`` (``flat``: ``(planner, fk, check)``) for a context's robot and sphere
     model with constraint frames ``ee_joints`` (built on first use)."""
     # The per-context memo is keyed by the model's arrays (by identity) too: a context whose
     # tables are replaced in place must not reuse the old build.
     model = tuple(id(collision_context.get(k)) for k in
                   ("robot", *_grim_build.ROBOT_KEYS, *_grim_build.OPTIONAL_ROBOT_KEYS, "proof_bounds"))
-    fast_key = (ee_joints, edge, collision_context.get("resolution"), model)
+    fast_key = (flat, ee_joints, edge, collision_context.get("resolution"), model)
     cached = collision_context.get("_prrax_targets_cache")
     if cached is not None and fast_key in cached:
         return cached[fast_key]
-    h = hashlib.sha1(f"{id(collision_context['robot'])}{ee_joints}{edge}{collision_context.get('resolution')}".encode())
+    h = hashlib.sha1(f"{id(collision_context['robot'])}{ee_joints}{edge}{flat}{collision_context.get('resolution')}".encode())
     for k in _grim_build.ROBOT_KEYS:
         h.update(np.ascontiguousarray(collision_context[k]).tobytes())
     for k in _grim_build.OPTIONAL_ROBOT_KEYS:
@@ -116,7 +116,7 @@ def _planner_targets(collision_context, ee_joints: tuple[int, ...], edge=None) -
     h.update(b"none" if pb is None else np.ascontiguousarray(pb, np.float32).tobytes())
     key = h.hexdigest()
     if key not in _targets:
-        _targets[key] = _grim_build.planner_targets(collision_context, ee_joints, edge=edge)
+        _targets[key] = _grim_build.planner_targets(collision_context, ee_joints, edge=edge, flat=flat)
     res = _targets[key]
     if cached is None:
         collision_context["_prrax_targets_cache"] = {fast_key: res}

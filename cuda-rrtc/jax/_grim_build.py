@@ -25,8 +25,9 @@ import jax.numpy as jnp
 import numpy as np
 
 CUDA_DIR = Path(__file__).resolve().parent.parent / "CUDA"
-_SOURCE = CUDA_DIR / "prrtc_planner"
 SYMBOLS = ("PrrtcPlannerFfi", "PrraxFkFfi", "PrraxTsrFfi", "PrraxCcFfi", "PrraxSimplifyFfi", "PrrtcCompactFfi")
+# The kinodynamic planner (jax/flask.py) is a build of its own; every build has PrraxFkFfi second.
+FLAT_SYMBOLS = ("PrraxFlatPlanFfi", "PrraxFkFfi", "PrraxFlatCheckFfi")
 # Baked tables above this go to global memory: __constant__ is 64 KB per module.
 _CONSTANT_BYTES = 48 * 1024
 
@@ -299,11 +300,12 @@ def _sources_hash() -> str:
     return h.hexdigest()[:16]
 
 
-def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, edge=None) -> tuple[str, ...]:
+def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, edge=None,
+                    flat: bool = False) -> tuple[str, ...]:
     """FFI target names ``(planner, fk, tsr)`` of the build for ``ctx``'s robot and sphere
     model, with the constraint Jacobians of the joint frames ``ee_joints`` (cricket2's traced
     end-effector Jacobian for one frame, the geometric Jacobian of traced frame poses for
-    several)."""
+    several). ``flat``: the kinodynamic planner's build, ``FLAT_SYMBOLS``."""
     from pyroffi import _grim
     _grim.ensure_importable()
     from grim.motion import _build
@@ -318,13 +320,16 @@ def planner_targets(ctx, ee_joints: tuple[int, ...] = (), traced: bool = True, e
              f"-DMAX_EE={max(len(ee_joints), 1)}",
              "-DGRIM_SOLVE_N_BUCKETS(X)=X(1)", f"-DPRRAX_SRC={_sources_hash()}",
              f"-DCONFIG_DIM_MAX={max(16, mr.n_act)}")   # configuration buffers fit the robot
-    if ctx.get("resolution") is not None:  # edge waypoints per unit of configuration distance (default 32)
-        flags += (f"-DPRRAX_RESOLUTION={float(ctx['resolution'])}f",)
-    key = hashlib.sha1("\x00".join((header, gen, *flags)).encode()).hexdigest()
+    resolution = ctx.get("resolution")     # edge waypoints per unit of configuration distance (default 32)
+    if flat and resolution is None:
+        resolution = 64   # shortcut curves graze obstacles: at 32, 29 of 120 MBM plans touched one between samples (3 at 64)
+    if resolution is not None:
+        flags += (f"-DPRRAX_RESOLUTION={float(resolution)}f",)
+    key = hashlib.sha1("\x00".join((str(flat), header, gen, *flags)).encode()).hexdigest()
     if key not in _cache:
-        so = _build.compile_kernel(str(_SOURCE), {"grim_robot_gen.cuh": header,
+        so = _build.compile_kernel(str(CUDA_DIR / ("prrtc_flat" if flat else "prrtc_planner")), {"grim_robot_gen.cuh": header,
                                                   "prrax_gen.cuh": gen}, flags)
-        names = _build.register(so, SYMBOLS)
+        names = _build.register(so, FLAT_SYMBOLS if flat else SYMBOLS)
         _so_by_target[names[0]] = Path(so)
         if traced:
             _validate_fk(robot, mr.n_joints, names[1])

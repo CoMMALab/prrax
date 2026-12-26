@@ -35,6 +35,29 @@ Each held object is one enclosing sphere, passed per call like the world: a new 
 nothing. It is checked against the world and the whole robot except the end effector holding it. Drop the
 object from the world obstacles while it is held.
 
+### Kinodynamic planning (FLASK)
+
+```python
+from prrax.jax import flask_plan
+r = flask_plan(start, goals, ctx, max_velocity, max_acceleration, min_vals=lo, max_vals=hi)
+t, q, qd = r.sample(0.01)               # or r.evaluate(t, level): position, velocity, acceleration
+```
+
+RRT-Connect over positions *and* velocities, for fully actuated arms: edges are the closed-form cubics of
+FLASK [7] (OMPL's `FlatStateSpace` at order 2), and the result is a trajectory in time, continuous in
+velocity and within the joint position, velocity and acceleration limits everywhere. Ends may be in
+motion; `flask_plan_batch` plans many problems in one launch; held objects are respected. It is a second
+build per robot (`CUDA/prrtc_flat.cu`), made on first use. Differences from the paper and OMPL:
+
+- the limits are tested on the polynomial's extrema, not at samples, and include acceleration;
+- an edge whose best duration breaks a limit is retried with longer ones (up to 12x);
+- edges are checked every 1/64 rad (the geometric planner: 1/32); a graze under a millimetre can still
+  slip between samples, so inflate obstacles by the clearance you need;
+- shortcutting works on a graph of up to 128 knots taken along the trajectory, not only its nodes.
+
+Not supported: torque limits (check the result), TSR constraints, heightmaps.
+`benchmark/benchmark_flask.py` compares it with the geometric planner on MotionBenchMaker.
+
 ### Benchmark assets and baselines (optional)
 
 | What | Needed for | How |
@@ -74,6 +97,7 @@ python benchmark/evaluate_mbm.py                   # MotionBenchMaker problems (
 python benchmark/evaluate_mbm_batched.py           # the same, batched per problem set
 python benchmark/benchmark_constrained.py --problems plane [--mode mcvamp|cprrtc]   # needs the mcvamp checkout
 python benchmark/benchmark_collision_checkers.py   # the planner's collision checkers compared
+python benchmark/benchmark_flask.py                # kinodynamic (FLASK) against geometric, every trajectory checked
 ```
 
 Use `CUDA_VISIBLE_DEVICES` to pick a GPU and `XLA_PYTHON_CLIENT_PREALLOCATE=false` when sharing one.
@@ -110,3 +134,8 @@ Use `CUDA_VISIBLE_DEVICES` to pick a GPU and `XLA_PYTHON_CLIENT_PREALLOCATE=fals
    *A New Method of Interpolation and Smooth Curve Fitting Based on Local Procedures.*  
    Journal of the ACM, 17(4), 589–602, 1970.  
    [Wikipedia](https://en.wikipedia.org/wiki/Akima_spline) | [DOI](https://doi.org/10.1145/321607.321609)
+
+7. **FLASK** — Thai Duong, Clayton W. Ramsey, Zachary Kingston, Wil Thomason, and Lydia E. Kavraki.  
+   *Ultrafast Sampling-based Kinodynamic Planning via Differential Flatness.*  
+   IEEE Transactions on Robotics, 2026.  
+   [Paper](https://arxiv.org/abs/2603.16059) | [OMPL implementation](https://github.com/ompl/ompl)

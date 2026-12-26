@@ -102,7 +102,7 @@ def test_targets_memo_follows_model(setup, monkeypatch) -> None:
     _, _, _, ctx, *_ = setup
     built = []
     monkeypatch.setattr(prrtc._grim_build, "planner_targets",
-                        lambda c, ee, edge=None: built.append(1) or (f"t{len(built)}",) * 6)
+                        lambda c, ee, edge=None, flat=False: built.append(1) or (f"t{len(built)}",) * 6)
     monkeypatch.setattr(prrtc, "_targets", {})
     c = dict(ctx)
     c.pop("_prrax_targets_cache", None)
