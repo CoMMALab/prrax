@@ -24,7 +24,11 @@ except ImportError as e:
     sys.exit(1)
 
 from prrax.jax import prrtc_plan_batch
-from prrax.jax.utils import load_vamp_problem, build_prrtc_collision_context, config_collision_report
+from prrax.jax.utils import (
+    load_vamp_problem,
+    build_prrtc_collision_context,
+    config_collision_report,
+)
 
 
 RESOURCE_ROOT = Path(__file__).resolve().parents[1] / "pyroffi" / "resources"
@@ -63,8 +67,11 @@ def select_diverse_trees(results, k: int = 20):
     """Pick up to ``k`` trees that maximize pairwise diversity in joint-space
     statistics via farthest-point sampling. Seeded with a solved result when
     available so the slider's solution path is non-empty."""
-    valid = [(i, r) for i, r in enumerate(results)
-             if r.tree_a_configs is not None and r.tree_b_configs is not None]
+    valid = [
+        (i, r)
+        for i, r in enumerate(results)
+        if r.tree_a_configs is not None and r.tree_b_configs is not None
+    ]
     if len(valid) <= k:
         return [r for _, r in valid]
 
@@ -118,9 +125,9 @@ def visualize_batched_trees(robot, urdf, results, obstacles=None, hz: float = 10
             obs_centroids.append(np.asarray(tm.centroid, dtype=np.float32))
             server.scene.add_mesh_trimesh(f"/world/obstacles/obj_{i}", mesh=tm)
 
-    server.scene.add_transform_controls("/ctrl/key",  position=(1.5,  -1.5, 2.5), scale=0.4)
-    server.scene.add_label("/ctrl/key/label",  "Key light")
-    server.scene.add_transform_controls("/ctrl/fill", position=(-1.5,  0.5, 1.5), scale=0.4)
+    server.scene.add_transform_controls("/ctrl/key", position=(1.5, -1.5, 2.5), scale=0.4)
+    server.scene.add_label("/ctrl/key/label", "Key light")
+    server.scene.add_transform_controls("/ctrl/fill", position=(-1.5, 0.5, 1.5), scale=0.4)
     server.scene.add_label("/ctrl/fill/label", "Fill light")
 
     server.scene.add_light_directional(
@@ -222,13 +229,14 @@ def visualize_batched_trees(robot, urdf, results, obstacles=None, hz: float = 10
     shown = [slider_configs]
     if first_solution_path is not None and simplify is not None:
         from path_toggles import add_simplify_toggles
-        shown = add_simplify_toggles(server, robot, ee_idx, first_solution_path, slider=slider,
-                                     line_width=4.0, **simplify)
+
+        shown = add_simplify_toggles(
+            server, robot, ee_idx, first_solution_path, slider=slider, line_width=4.0, **simplify
+        )
 
     solved_count = sum(1 for r in results if r.solved)
     print(
-        f"\nBatched tree visualization: {solved_count}/{len(results)} solved "
-        f"(colored per batch)."
+        f"\nBatched tree visualization: {solved_count}/{len(results)} solved (colored per batch)."
     )
     print(f"Viewer running at http://localhost:{server.get_port()}  |  Press Ctrl+C to exit.")
     urdf_vis.update_cfg(slider_configs[0])
@@ -312,7 +320,8 @@ def main():
     starts = jnp.broadcast_to(start_config, (args.batch_size, n_act))
     goals = jnp.broadcast_to(goal_config, (args.batch_size, 1, n_act))
 
-    plan_kwargs = dict(return_trees=True,
+    plan_kwargs = dict(
+        return_trees=True,
         start_configs=starts,
         goal_configs=goals,
         max_iterations=args.max_iterations,
@@ -355,8 +364,13 @@ def main():
         diverse_results = select_diverse_trees(results, k=20)
         print(f"  Visualizing {len(diverse_results)} most diverse trees (of {len(results)}).")
         visualize_batched_trees(
-            robot=robot, urdf=urdf, results=diverse_results, obstacles=obstacles,
-            simplify=dict(collision_context=collision_context, lo=lo, hi=hi, step_size=args.step_size),
+            robot=robot,
+            urdf=urdf,
+            results=diverse_results,
+            obstacles=obstacles,
+            simplify=dict(
+                collision_context=collision_context, lo=lo, hi=hi, step_size=args.step_size
+            ),
         )
 
     print("\nDone.")

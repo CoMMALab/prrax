@@ -19,6 +19,7 @@ from tqdm import tqdm
 
 try:
     from loguru import logger
+
     logger.remove()
     logger.add(sys.stderr, level="WARNING")
 except Exception:
@@ -26,6 +27,7 @@ except Exception:
 
 try:
     from tabulate import tabulate
+
     HAS_TABULATE = True
 except ModuleNotFoundError:
     HAS_TABULATE = False
@@ -58,6 +60,7 @@ except ModuleNotFoundError:
         if isinstance(data, pd.DataFrame):
             return data.to_string()
         return str(data)
+
 
 from pyroffi.collision._obstacles import create_collision_environment
 from pyroffi.collision._robot_collision import RobotCollisionSpherized
@@ -107,12 +110,8 @@ def verify_robot_collision_context(
     )
 
     # 2. Config-dimension agreement
-    assert lo_np.shape[0] == n_act, (
-        f"[{robot_name}] lo.shape[0]={lo_np.shape[0]} != n_act={n_act}"
-    )
-    assert hi_np.shape[0] == n_act, (
-        f"[{robot_name}] hi.shape[0]={hi_np.shape[0]} != n_act={n_act}"
-    )
+    assert lo_np.shape[0] == n_act, f"[{robot_name}] lo.shape[0]={lo_np.shape[0]} != n_act={n_act}"
+    assert hi_np.shape[0] == n_act, f"[{robot_name}] hi.shape[0]={hi_np.shape[0]} != n_act={n_act}"
     if start is not None:
         start_np = np.asarray(start)
         assert start_np.shape[-1] == n_act, (
@@ -141,33 +140,38 @@ def verify_robot_collision_context(
     #    A constant negative distance means the SRDF is missing an adjacent-link
     #    disable entry -- the CUDA planner will reject every configuration.
     zero_cfg = jnp.zeros(n_act, dtype=jnp.float32)
-    self_dists_zero = np.asarray(
-        robot_coll.compute_self_collision_distance(robot_model, zero_cfg)
-    )
+    self_dists_zero = np.asarray(robot_coll.compute_self_collision_distance(robot_model, zero_cfg))
     always_coll_mask = self_dists_zero < 0
     if np.any(always_coll_mask):
         active_i = np.asarray(robot_coll.active_idx_i)
         active_j = np.asarray(robot_coll.active_idx_j)
         bad_pairs = [
-            (robot_coll.link_names[active_i[k]], robot_coll.link_names[active_j[k]],
-             float(self_dists_zero[k]))
+            (
+                robot_coll.link_names[active_i[k]],
+                robot_coll.link_names[active_j[k]],
+                float(self_dists_zero[k]),
+            )
             for k in np.where(always_coll_mask)[0]
         ]
         raise AssertionError(
             f"[{robot_name}] {len(bad_pairs)} self-collision pair(s) are always in collision "
             f"at the zero configuration. These missing SRDF disable_collisions entries will "
             f"cause the CUDA planner to reject EVERY configuration:\n"
-            + "\n".join(
-                f"  {ln1} <-> {ln2}  (dist={d:.6f})" for ln1, ln2, d in bad_pairs
-            )
+            + "\n".join(f"  {ln1} <-> {ln2}  (dist={d:.6f})" for ln1, ln2, d in bad_pairs)
         )
 
     # 9. Start/goal collision-free check (self-collision only; world obstacles are
     #    problem-specific so we test structural validity against an empty environment).
     def _self_collision_report(cfg):
-        min_self = float(np.min(np.asarray(
-            robot_coll.compute_self_collision_distance(robot_model, jnp.asarray(cfg, dtype=jnp.float32))
-        )))
+        min_self = float(
+            np.min(
+                np.asarray(
+                    robot_coll.compute_self_collision_distance(
+                        robot_model, jnp.asarray(cfg, dtype=jnp.float32)
+                    )
+                )
+            )
+        )
         return min_self
 
     if start is not None:
@@ -211,8 +215,7 @@ def load_robot_dataset(robot: str) -> dict[str, Any]:
             return pickle.load(f)
 
     raise RuntimeError(
-        f"Unable to load MBM dataset for robot '{robot}' from {robot_dir}; "
-        "expected problems.pkl"
+        f"Unable to load MBM dataset for robot '{robot}' from {robot_dir}; expected problems.pkl"
     )
 
 

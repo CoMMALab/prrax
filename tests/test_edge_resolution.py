@@ -46,15 +46,24 @@ def test_edge_resolution() -> None:
                 worst = np.inf
                 for p in probs:
                     r = P.prrtc_plan(
-                        p["start"], np.asarray([p["goal"]]), collision_context=dict(ctx, world_boxes=p["boxes"]),
+                        p["start"],
+                        np.asarray([p["goal"]]),
+                        collision_context=dict(ctx, world_boxes=p["boxes"]),
                         constraints=[B.tsr_constraint(robot, p["tsr"])] if constrained else [],
-                        projection=P.ProjectionSettings(mode="cprrtc"), shortcut_rounds=sr,
-                        max_iterations=2000, step_size=1.0, num_new_samples=64, granularity=16,
-                        max_nodes=100_000, dynamic_domain=False, min_vals=lo, max_vals=hi,
-                        collision_checker=checker)
+                        projection=P.ProjectionSettings(mode="cprrtc"),
+                        shortcut_rounds=sr,
+                        max_iterations=2000,
+                        step_size=1.0,
+                        num_new_samples=64,
+                        granularity=16,
+                        max_nodes=100_000,
+                        dynamic_domain=False,
+                        min_vals=lo,
+                        max_vals=hi,
+                        collision_checker=checker,
+                    )
                     assert r.solved, (checker, constrained, sr)
                     worst = min(worst, min_clearance(r.path, p["boxes"]))
                 label = f"{checker}, {'constrained' if constrained else 'unconstrained'}, shortcut_rounds={sr}"
                 assert worst >= -1e-3, f"{label}: clips through by {-worst:.4f} m"
                 print(f"{label}: min clearance at 1/64 rad {worst:.4f} m")
-

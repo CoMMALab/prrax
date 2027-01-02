@@ -122,7 +122,9 @@ def world_obstacles_to_exact(obstacles) -> dict[str, np.ndarray]:
         p1, p2, r = wc[:, :3], wc[:, 3:6], wc[:, 6]
         v = p2 - p1
         len2 = np.sum(v * v, axis=1)
-        t = np.where(len2 > 1e-12, np.clip(-np.sum(p1 * v, axis=1) / np.maximum(len2, 1e-12), 0.0, 1.0), 0.0)
+        t = np.where(
+            len2 > 1e-12, np.clip(-np.sum(p1 * v, axis=1) / np.maximum(len2, 1e-12), 0.0, 1.0), 0.0
+        )
         closest = p1 + t[:, None] * v
         d = np.maximum(0.0, np.linalg.norm(closest, axis=1) - r)
         wc = wc[np.argsort(d, kind="stable")]
@@ -160,14 +162,34 @@ def heightmap_to_exact(hm) -> np.ndarray:
     data = np.asarray(hm.height_data, np.float32)
     rows, cols = data.shape
     c = np.asarray(hm.pose.translation(), np.float32)
-    head = np.array([1.0, rows, cols, c[0], c[1], c[2], float(hm.x_scale), float(hm.y_scale),
-                     float(hm.height_scale)], np.float32)
+    head = np.array(
+        [
+            1.0,
+            rows,
+            cols,
+            c[0],
+            c[1],
+            c[2],
+            float(hm.x_scale),
+            float(hm.y_scale),
+            float(hm.height_scale),
+        ],
+        np.float32,
+    )
     return np.concatenate([head, data.ravel()])
 
 
-def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_spheres=None, world_mask=None,
-                                  resolution=None, coarse_srdf_path=None, auto_coarse_srdf=True,
-                                  sub_group_max_spheres: int = 0):
+def build_prrtc_collision_context(
+    robot,
+    robot_coll,
+    world_obstacles,
+    attached_spheres=None,
+    world_mask=None,
+    resolution=None,
+    coarse_srdf_path=None,
+    auto_coarse_srdf=True,
+    sub_group_max_spheres: int = 0,
+):
     """Build collision_context dict expected by cuda-rrtc/jax/prrtc.py.
 
     The robot and its sphere model select the planner build (baked into it); the world
@@ -195,9 +217,9 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         np.arange(n_links, dtype=np.int32)[:, None],
         (n_links, n_spheres_per_link),
     )
-    raw_link_per_sphere = link_ids[valid]              # raw link id per valid fine sphere
-    local_per_sphere = sphere_local_full[valid]        # [n_valid, 3]
-    radius_per_sphere = sphere_radius_full[valid]      # [n_valid]
+    raw_link_per_sphere = link_ids[valid]  # raw link id per valid fine sphere
+    local_per_sphere = sphere_local_full[valid]  # [n_valid, 3]
+    radius_per_sphere = sphere_radius_full[valid]  # [n_valid]
 
     parent_joint_indices = np.asarray(robot.links.parent_joint_indices, dtype=np.int32)
     joint_per_sphere = parent_joint_indices[raw_link_per_sphere]  # FK frame per fine sphere
@@ -207,7 +229,11 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         local_per_sphere = np.concatenate((local_per_sphere, att[:, :3]))
         radius_per_sphere = np.concatenate((radius_per_sphere, att[:, 3]))
 
-    world = np.ones(len(radius_per_sphere), bool) if world_mask is None else np.asarray(world_mask, bool)
+    world = (
+        np.ones(len(radius_per_sphere), bool)
+        if world_mask is None
+        else np.asarray(world_mask, bool)
+    )
 
     # --- Group fine spheres by FK frame and sort so each group is contiguous. ---
     # The CUDA planner can then gate the fine check on a per-group "dirty" flag set by a
@@ -232,11 +258,11 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         group_ends = np.zeros((0,), dtype=np.int64)
 
     sphere_world = world[order].astype(np.int32)
-    coarse_world = np.array([sphere_world[s:e].any() for s, e in zip(group_starts, group_ends)], np.int32)
+    coarse_world = np.array(
+        [sphere_world[s:e].any() for s, e in zip(group_starts, group_ends)], np.int32
+    )
     coarse_sphere_link_idx = sphere_link_idx[group_starts].astype(np.int32)
-    fine_link_offsets = np.concatenate(
-        (group_starts, [sphere_link_idx.shape[0]])
-    ).astype(np.int32)
+    fine_link_offsets = np.concatenate((group_starts, [sphere_link_idx.shape[0]])).astype(np.int32)
 
     coarse_sphere_local = np.zeros((group_starts.shape[0], 3), dtype=np.float32)
     coarse_sphere_radius = np.zeros((group_starts.shape[0],), dtype=np.float32)
@@ -283,7 +309,15 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
                     gc = 0.5 * (glocs.min(axis=0) + glocs.max(axis=0))
                     gr = float(np.max(np.linalg.norm(glocs - gc, axis=1) + grads)) + 1e-5
                     sub_group_fine_ranges.append((gs, ge))
-                    sub_group_bs.append([float(coarse_sphere_link_idx[k]), float(gc[0]), float(gc[1]), float(gc[2]), gr])
+                    sub_group_bs.append(
+                        [
+                            float(coarse_sphere_link_idx[k]),
+                            float(gc[0]),
+                            float(gc[1]),
+                            float(gc[2]),
+                            gr,
+                        ]
+                    )
                 sub_group_ranges[k] = (sg_start, len(sub_group_fine_ranges))
 
     sub_group_fine_ranges_arr = (
@@ -310,7 +344,9 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         coarse_srdf_stats = gen["stats"]
 
     flat_index = np.full((n_links, n_spheres_per_link), -1, dtype=np.int32)
-    flat_index[valid] = new_index_of_old[: int(valid.sum())]  # raw (link, slot) -> NEW sorted fine index (attached spheres come last)
+    flat_index[valid] = new_index_of_old[
+        : int(valid.sum())
+    ]  # raw (link, slot) -> NEW sorted fine index (attached spheres come last)
     link_names = list(robot.links.names)
 
     def pair_tables(prove: bool) -> dict[str, np.ndarray]:
@@ -332,11 +368,15 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
             prov = provably_sep.get((li, lj)) if prove else None
             if prov is not None and prov.shape == (a.size, b.size):
                 if prov.all():
-                    continue   # no pair between the links can touch: the coarse pair goes too
+                    continue  # no pair between the links can touch: the coarse pair goes too
                 ii, jj = np.nonzero(~prov)
                 block = np.stack([a[ii], b[jj]], axis=-1).astype(np.int32)
             else:
-                block = np.stack(np.meshgrid(a, b, indexing="ij"), axis=-1).reshape(-1, 2).astype(np.int32)
+                block = (
+                    np.stack(np.meshgrid(a, b, indexing="ij"), axis=-1)
+                    .reshape(-1, 2)
+                    .astype(np.int32)
+                )
             blocks.append(block)
             coarse.append((gi, gj))
             ranges.append((cursor, cursor + block.shape[0]))
@@ -344,18 +384,31 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
             # Tight bounding spheres around only this pair's remaining fine spheres
             ua, ub = np.unique(block[:, 0]), np.unique(block[:, 1])
             ca = 0.5 * (sphere_local[ua].min(axis=0) + sphere_local[ua].max(axis=0))
-            rad_a = float(np.max(np.linalg.norm(sphere_local[ua] - ca, axis=1) + sphere_radius[ua])) + 1e-5
+            rad_a = (
+                float(np.max(np.linalg.norm(sphere_local[ua] - ca, axis=1) + sphere_radius[ua]))
+                + 1e-5
+            )
             cb = 0.5 * (sphere_local[ub].min(axis=0) + sphere_local[ub].max(axis=0))
-            rad_b = float(np.max(np.linalg.norm(sphere_local[ub] - cb, axis=1) + sphere_radius[ub])) + 1e-5
-            tight.append(int(rad_a < float(coarse_sphere_radius[gi]) - 1e-4
-                             or rad_b < float(coarse_sphere_radius[gj]) - 1e-4))
+            rad_b = (
+                float(np.max(np.linalg.norm(sphere_local[ub] - cb, axis=1) + sphere_radius[ub]))
+                + 1e-5
+            )
+            tight.append(
+                int(
+                    rad_a < float(coarse_sphere_radius[gi]) - 1e-4
+                    or rad_b < float(coarse_sphere_radius[gj]) - 1e-4
+                )
+            )
             bs_a.append([float(coarse_sphere_link_idx[gi]), *map(float, ca), rad_a])
             bs_b.append([float(coarse_sphere_link_idx[gj]), *map(float, cb), rad_b])
 
         def arr(x, width, dtype):
             return np.asarray(x, dtype).reshape(-1, width) if x else np.zeros((0, width), dtype)
+
         return {
-            "self_pairs": np.concatenate(blocks).astype(np.int32) if blocks else np.zeros((0, 2), np.int32),
+            "self_pairs": np.concatenate(blocks).astype(np.int32)
+            if blocks
+            else np.zeros((0, 2), np.int32),
             "coarse_self_pairs": arr(coarse, 2, np.int32),
             "self_pair_ranges": arr(ranges, 2, np.int32),
             "self_pair_bs_a": arr(bs_a, 5, np.float32),
@@ -370,21 +423,32 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         # A coarse pair is only ever dropped when no fine pair under it can collide (fine SRDF
         # or proof); a coarse SRDF entry for a pair with live fine pairs cannot hide them -- the
         # coarse check then still gates them -- so such entries change nothing.
-        live = {frozenset((link_names[int(i)], link_names[int(j)]))
-                for i, j in zip(np.asarray(robot_coll.active_idx_i), np.asarray(robot_coll.active_idx_j))}
-        ignored = sorted(tuple(sorted(p)) for p in parse_srdf_disabled_pairs(coarse_srdf_path) & live)
+        live = {
+            frozenset((link_names[int(i)], link_names[int(j)]))
+            for i, j in zip(
+                np.asarray(robot_coll.active_idx_i), np.asarray(robot_coll.active_idx_j)
+            )
+        }
+        ignored = sorted(
+            tuple(sorted(p)) for p in parse_srdf_disabled_pairs(coarse_srdf_path) & live
+        )
         if ignored:
             import warnings
-            warnings.warn(f"coarse_srdf_path: {len(ignored)} link pair(s) still have fine pairs that can "
-                          f"collide and stay checked: {ignored[:5]}{' ...' if len(ignored) > 5 else ''}")
+
+            warnings.warn(
+                f"coarse_srdf_path: {len(ignored)} link pair(s) still have fine pairs that can "
+                f"collide and stay checked: {ignored[:5]}{' ...' if len(ignored) > 5 else ''}"
+            )
 
     # The joint bounds the proofs hold for: the planner may use the pruned tables only while it
     # samples (and projects) inside them. Continuous revolute joints (no finite limits) cover the
     # whole circle, so any value is inside.
     lim_lo = np.asarray(robot.joints.lower_limits, np.float64)
     lim_hi = np.asarray(robot.joints.upper_limits, np.float64)
-    proof_bounds = (np.where(np.isfinite(lim_lo), lim_lo, -np.inf).astype(np.float32),
-                    np.where(np.isfinite(lim_hi), lim_hi, np.inf).astype(np.float32))
+    proof_bounds = (
+        np.where(np.isfinite(lim_lo), lim_lo, -np.inf).astype(np.float32),
+        np.where(np.isfinite(lim_hi), lim_hi, np.inf).astype(np.float32),
+    )
 
     world_geom = world_obstacles_to_exact(world_obstacles)
 
@@ -408,7 +472,7 @@ def build_prrtc_collision_context(robot, robot_coll, world_obstacles, attached_s
         "unpruned_self_pairs": unpruned if unpruned is not pruned else None,
         "proof_bounds": proof_bounds if unpruned is not pruned else None,
         "sphere_world": sphere_world,  # 0: self-collision only
-        "resolution": resolution,      # None: the build default (32 per unit)
+        "resolution": resolution,  # None: the build default (32 per unit)
         "coarse_world": coarse_world,
         **world_geom,
     }

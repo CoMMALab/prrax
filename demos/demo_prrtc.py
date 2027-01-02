@@ -17,7 +17,11 @@ from pyroffi.collision._obstacles import create_collision_environment
 from pyroffi.collision._robot_collision import RobotCollisionSpherized
 
 from prrax.jax import prrtc_plan, prrtc_plan_batch
-from prrax.jax.utils import load_vamp_problem, build_prrtc_collision_context, config_collision_report
+from prrax.jax.utils import (
+    load_vamp_problem,
+    build_prrtc_collision_context,
+    config_collision_report,
+)
 
 
 RESOURCE_ROOT = Path(__file__).resolve().parents[1] / "pyroffi" / "resources"
@@ -27,8 +31,10 @@ PANDA_URDF = RESOURCE_ROOT / "panda" / "panda_spherized.urdf"
 def _slice_collision_context(base_ctx: dict, *, world_spheres_keep: int) -> dict:
     """Clone collision context while trimming its world spheres (the robot model is baked)."""
     out = dict(base_ctx)
-    ws = np.asarray(base_ctx.get("world_spheres", np.zeros((0, 4), dtype=np.float32)), dtype=np.float32)
-    out["world_spheres"] = ws[:max(0, min(int(world_spheres_keep), int(ws.shape[0])))]
+    ws = np.asarray(
+        base_ctx.get("world_spheres", np.zeros((0, 4), dtype=np.float32)), dtype=np.float32
+    )
+    out["world_spheres"] = ws[: max(0, min(int(world_spheres_keep), int(ws.shape[0])))]
     return out
 
 
@@ -114,22 +120,33 @@ def visualize_tree_with_viser(robot, urdf, result, obstacles=None, hz: float = 1
     segs_a = _build_edge_segments(pts_a, parents_a)
     segs_b = _build_edge_segments(pts_b, parents_b)
     if segs_a is not None:
-        server.scene.add_line_segments("/tree_a/edges", points=segs_a, colors=(80, 140, 255), line_width=1.0)
+        server.scene.add_line_segments(
+            "/tree_a/edges", points=segs_a, colors=(80, 140, 255), line_width=1.0
+        )
     if segs_b is not None:
-        server.scene.add_line_segments("/tree_b/edges", points=segs_b, colors=(255, 140, 80), line_width=1.0)
+        server.scene.add_line_segments(
+            "/tree_b/edges", points=segs_b, colors=(255, 140, 80), line_width=1.0
+        )
 
     # URDF slider over the solved path (trees are shown as point clouds); start tree if unsolved.
     # The solved path is drawn raw, shortcut and/or B-spline smoothed per the GUI checkboxes.
-    all_configs = np.array(result.path, dtype=np.float32) if (result.solved and result.path is not None) else configs_a
+    all_configs = (
+        np.array(result.path, dtype=np.float32)
+        if (result.solved and result.path is not None)
+        else configs_a
+    )
     urdf_vis = ViserUrdf(server, urdf, root_node_name="/robot")
     slider = server.gui.add_slider("Node", min=0, max=len(all_configs) - 1, step=1, initial_value=0)
     shown = [all_configs]
     if result.solved and result.path is not None and simplify is not None:
         from path_toggles import add_simplify_toggles
+
         shown = add_simplify_toggles(server, robot, ee_idx, all_configs, slider=slider, **simplify)
 
     status = "SOLVED" if result.solved else "FAILED"
-    print(f"\nTree visualization [{status}] — tree_a={result.tree_a_size} nodes, tree_b={result.tree_b_size} nodes")
+    print(
+        f"\nTree visualization [{status}] — tree_a={result.tree_a_size} nodes, tree_b={result.tree_b_size} nodes"
+    )
     print(f"Viewer running at http://localhost:{server.get_port()}  |  Press Ctrl+C to exit.")
     urdf_vis.update_cfg(all_configs[0])
     try:
@@ -246,10 +263,10 @@ def main():
     )
     obstacles = create_collision_environment(vamp_problem) if vamp_problem is not None else []
     collision_context = build_prrtc_collision_context(robot, robot_coll, obstacles)
-    ws = collision_context['world_spheres'].shape[0]
-    wc = collision_context.get('world_capsules', np.empty((0,))).shape[0]
-    wb = collision_context.get('world_boxes', np.empty((0,))).shape[0]
-    wh = collision_context.get('world_halfspaces', np.empty((0,))).shape[0]
+    ws = collision_context["world_spheres"].shape[0]
+    wc = collision_context.get("world_capsules", np.empty((0,))).shape[0]
+    wb = collision_context.get("world_boxes", np.empty((0,))).shape[0]
+    wh = collision_context.get("world_halfspaces", np.empty((0,))).shape[0]
     print(
         "  Collision context: "
         f"robot_spheres={collision_context['sphere_radius'].shape[0]}, "
@@ -314,7 +331,8 @@ def main():
     single_result = None
     if roots_valid:
         try:
-            single_plan_kwargs = dict(return_trees=True,
+            single_plan_kwargs = dict(
+                return_trees=True,
                 start_config=start_config,
                 goal_configs=goal_config.reshape(1, -1),
                 max_iterations=5000,
@@ -338,8 +356,7 @@ def main():
             print(f"  Cost: {result.cost:.4f}")
             if result.kernel_time_ms is not None:
                 print(
-                    "  GPU planner-kernel time (no host dispatch): "
-                    f"{result.kernel_time_ms:.3f} ms"
+                    f"  GPU planner-kernel time (no host dispatch): {result.kernel_time_ms:.3f} ms"
                 )
                 if result.iterations > 0:
                     us_per_iter = (result.kernel_time_ms * 1000.0) / float(result.iterations)
@@ -362,6 +379,7 @@ def main():
         except Exception as e:
             print(f"  Error: {e}")
             import traceback
+
             traceback.print_exc()
     else:
         print("  Skipped: invalid start/goal roots for source-like evaluation")
@@ -389,7 +407,9 @@ def main():
                 grep = config_collision_report(robot, robot_coll, goals_np[i], obstacles)
                 retries += 1
 
-        max_ws = int(collision_context.get("world_spheres", np.empty((0, 4), dtype=np.float32)).shape[0])
+        max_ws = int(
+            collision_context.get("world_spheres", np.empty((0, 4), dtype=np.float32)).shape[0]
+        )
         per_problem_contexts = []
         for i in range(batch_size):
             if i % 2 == 0:
@@ -419,7 +439,7 @@ def main():
         results = prrtc_plan_batch(**batch_plan_kwargs)
         print(
             "  Batch collision contexts: mixed per-problem "
-            f"(unique_world_spheres={[c.get('world_spheres', np.empty((0,4))).shape[0] for c in per_problem_contexts]})"
+            f"(unique_world_spheres={[c.get('world_spheres', np.empty((0, 4))).shape[0] for c in per_problem_contexts]})"
         )
         kernel_times = [r.kernel_time_ms for r in results if r.kernel_time_ms is not None]
         if kernel_times:
@@ -446,11 +466,12 @@ def main():
                 )
 
         success_rate = sum(1 for r in results if r.solved) / batch_size
-        print(f"\n  Success rate: {success_rate*100:.1f}%")
+        print(f"\n  Success rate: {success_rate * 100:.1f}%")
 
     except Exception as e:
         print(f"  Error: {e}")
         import traceback
+
         traceback.print_exc()
 
     if not args.no_viz:

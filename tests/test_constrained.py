@@ -41,8 +41,12 @@ def test_constrained() -> None:
     q = rng.uniform(np.asarray(lo), np.asarray(hi), size=(256, 7)).astype(np.float32)
     err, _, _ = P.constraint_error(ctx, [con], q, proj, lo, hi)
     ref = B.reference_error(robot, con, q)
-    assert np.allclose(np.asarray(err), ref, rtol=1e-3, atol=1e-4), np.abs(np.asarray(err) - ref).max()
-    print(f"1. TSR error matches the JAX reference (max diff {np.abs(np.asarray(err) - ref).max():.2e})")
+    assert np.allclose(np.asarray(err), ref, rtol=1e-3, atol=1e-4), np.abs(
+        np.asarray(err) - ref
+    ).max()
+    print(
+        f"1. TSR error matches the JAX reference (max diff {np.abs(np.asarray(err) - ref).max():.2e})"
+    )
 
     # 2. Projection of perturbed on-manifold configurations.
     seeds = np.asarray([p["start"] for p in line[:64]], np.float32)
@@ -50,16 +54,24 @@ def test_constrained() -> None:
     noisy = seeds + rng.normal(scale=0.05, size=seeds.shape).astype(np.float32)
     n_ok, n_on = 0, 0
     for i in range(len(seeds)):
-        _, q_proj, ok = P.constraint_error(ctx, [cons[i]], noisy[i:i + 1], proj, lo, hi)
+        _, q_proj, ok = P.constraint_error(ctx, [cons[i]], noisy[i : i + 1], proj, lo, hi)
         if bool(ok[0]):
             n_ok += 1
             n_on += bool(B.reference_error(robot, cons[i], np.asarray(q_proj))[0] <= tol)
     assert n_ok >= 0.9 * len(seeds) and n_on == n_ok, (n_ok, n_on)
     print(f"2. projection converged {n_ok}/{len(seeds)}, all on the manifold per the reference")
 
-    kw = dict(max_iterations=2000, step_size=1.0, num_new_samples=64, granularity=16,
-              max_nodes=100_000, dynamic_domain=False, min_vals=lo, max_vals=hi,
-              collision_checker="binary_coarse")
+    kw = dict(
+        max_iterations=2000,
+        step_size=1.0,
+        num_new_samples=64,
+        granularity=16,
+        max_nodes=100_000,
+        dynamic_domain=False,
+        min_vals=lo,
+        max_vals=hi,
+        collision_checker="binary_coarse",
+    )
 
     def check(results, probs, cons_lists, label):
         n_bad = 0
@@ -78,35 +90,63 @@ def test_constrained() -> None:
         res, cl = [], []
         for p in probs:
             c = [B.tsr_constraint(robot, p["tsr"])]
-            res.append(P.prrtc_plan(p["start"], np.asarray([p["goal"]]),
-                                    collision_context=dict(ctx, world_boxes=p["boxes"]),
-                                    constraints=c, projection=pr, **kw))
+            res.append(
+                P.prrtc_plan(
+                    p["start"],
+                    np.asarray([p["goal"]]),
+                    collision_context=dict(ctx, world_boxes=p["boxes"]),
+                    constraints=c,
+                    projection=pr,
+                    **kw,
+                )
+            )
             cl.append(c)
         check(res, probs, cl, f"single {mode}")
 
     # 3b. Batched: per-problem worlds and constraints in one call.
     batch = plane[100:108]
-    res = P.prrtc_plan_batch(np.asarray([p["start"] for p in batch]),
-                             np.asarray([p["goal"] for p in batch])[:, None],
-                             collision_context=[dict(ctx, world_boxes=p["boxes"]) for p in batch],
-                             constraints=[[B.tsr_constraint(robot, p["tsr"])] for p in batch],
-                             projection=proj, **dict(kw, max_nodes=20_000))
-    check(res, batch, [[B.tsr_constraint(robot, p["tsr"])] for p in batch], "batch, per-problem constraints")
+    res = P.prrtc_plan_batch(
+        np.asarray([p["start"] for p in batch]),
+        np.asarray([p["goal"] for p in batch])[:, None],
+        collision_context=[dict(ctx, world_boxes=p["boxes"]) for p in batch],
+        constraints=[[B.tsr_constraint(robot, p["tsr"])] for p in batch],
+        projection=proj,
+        **dict(kw, max_nodes=20_000),
+    )
+    check(
+        res,
+        batch,
+        [[B.tsr_constraint(robot, p["tsr"])] for p in batch],
+        "batch, per-problem constraints",
+    )
 
     # 3c. Two constraints on one frame (cyclic projection): a plane-with-orientation problem's
     # TSR split into its position rows and its orientation rows.
     p = B.load_problems("plane", keep_orientation=True)[7]
     off, ref_pose, lo_b, hi_b = p["tsr"]
-    pos = B.tsr_constraint(robot, (off, ref_pose, list(lo_b[:3]) + [-1000.0] * 3, list(hi_b[:3]) + [1000.0] * 3))
-    ori = B.tsr_constraint(robot, (off, ref_pose, [-1000.0] * 3 + list(lo_b[3:]), [1000.0] * 3 + list(hi_b[3:])))
-    err0 = np.asarray(P.constraint_error(ctx, [pos, ori], np.asarray([p["start"], p["goal"]]), proj, lo, hi)[0])
+    pos = B.tsr_constraint(
+        robot, (off, ref_pose, list(lo_b[:3]) + [-1000.0] * 3, list(hi_b[:3]) + [1000.0] * 3)
+    )
+    ori = B.tsr_constraint(
+        robot, (off, ref_pose, [-1000.0] * 3 + list(lo_b[3:]), [1000.0] * 3 + list(hi_b[3:]))
+    )
+    err0 = np.asarray(
+        P.constraint_error(ctx, [pos, ori], np.asarray([p["start"], p["goal"]]), proj, lo, hi)[0]
+    )
     if np.all(err0 <= proj.tol):
-        r = P.prrtc_plan(p["start"], np.asarray([p["goal"]]), collision_context=dict(ctx, world_boxes=p["boxes"]),
-                         constraints=[pos, ori], projection=proj, **kw)
+        r = P.prrtc_plan(
+            p["start"],
+            np.asarray([p["goal"]]),
+            collision_context=dict(ctx, world_boxes=p["boxes"]),
+            constraints=[pos, ori],
+            projection=proj,
+            **kw,
+        )
         check([r], [p], [[pos, ori]], "two constraints (cyclic projection)")
     else:
-        print(f"3. two constraints: skipped, problem 7's start/goal violate the orientation TSR ({err0})")
-
+        print(
+            f"3. two constraints: skipped, problem 7's start/goal violate the orientation TSR ({err0})"
+        )
 
 
 def test_non_unit_reference_quaternion() -> None:
@@ -116,8 +156,10 @@ def test_non_unit_reference_quaternion() -> None:
     p = B.load_problems("plane")[120]
     con, ctx = B.tsr_constraint(robot, p["tsr"]), B.make_context(robot, coll, maze=False)
     proj = B.PRRTC.ProjectionSettings(mode="cprrtc")
-    lo, hi = (np.asarray(x, np.float32) for x in (robot.joints.lower_limits, robot.joints.upper_limits))
+    lo, hi = (
+        np.asarray(x, np.float32) for x in (robot.joints.lower_limits, robot.joints.upper_limits)
+    )
     q = np.random.default_rng(0).uniform(lo, hi, (65536, 7)).astype(np.float32)
     _, q_proj, ok = B.PRRTC.constraint_error(ctx, [con], q, proj, lo, hi)
     err = B.reference_error(robot, con, np.asarray(q_proj)[ok])
-    assert ok.sum() > 1000 and err.max() <= proj.tol * 1.001, err.max()   # float32 rounding only
+    assert ok.sum() > 1000 and err.max() <= proj.tol * 1.001, err.max()  # float32 rounding only

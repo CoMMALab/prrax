@@ -61,13 +61,29 @@ def load_problems(name: str, keep_orientation: bool = False) -> list[dict]:
     """McVAMP's problems: start, goal, boxes [N, 15], TSR (offset, reference, lower, upper)."""
     if name == "maze":
         cub = json.loads((ASSETS / "environments" / "maze" / "cuboids.json").read_text())
-        boxes = _boxes([[o["x"], o["y"], o["z"]] for o in cub],
-                       [[o["dx"] / 2, o["dy"] / 2, o["dz"] / 2] for o in cub])
-        tsr = ([1, 0, 0, 0, 0, 0, 0], [0, 1.0, 0, 0.0, 0.29276255, -0.55347496, 0.20607783],
-               [-10.01, -10.01, -0.01, -0.01, -0.01, -10.01], [10.01, 10.01, 0.01, 0.01, 0.01, 10.01])
-        items = json.loads((ASSETS / "problems" / "benchmark" / "maze_pen_problems.json").read_text())
-        return [dict(start=p["problem_start"], goal=p["problem_end"], boxes=boxes, tsr=tsr,
-                     n_obstacles=len(cub)) for p in items]
+        boxes = _boxes(
+            [[o["x"], o["y"], o["z"]] for o in cub],
+            [[o["dx"] / 2, o["dy"] / 2, o["dz"] / 2] for o in cub],
+        )
+        tsr = (
+            [1, 0, 0, 0, 0, 0, 0],
+            [0, 1.0, 0, 0.0, 0.29276255, -0.55347496, 0.20607783],
+            [-10.01, -10.01, -0.01, -0.01, -0.01, -10.01],
+            [10.01, 10.01, 0.01, 0.01, 0.01, 10.01],
+        )
+        items = json.loads(
+            (ASSETS / "problems" / "benchmark" / "maze_pen_problems.json").read_text()
+        )
+        return [
+            dict(
+                start=p["problem_start"],
+                goal=p["problem_end"],
+                boxes=boxes,
+                tsr=tsr,
+                n_obstacles=len(cub),
+            )
+            for p in items
+        ]
 
     items = json.loads((ASSETS / "problems" / "benchmark" / f"{name}_problems.json").read_text())
     out = []
@@ -78,8 +94,15 @@ def load_problems(name: str, keep_orientation: bool = False) -> list[dict]:
             lo[3:], hi[3:] = [-1000.0] * 3, [1000.0] * 3
         # McVAMP's constructor order: (rTe, wTr) = (ref_frame_w_world, eef_transforms).
         tsr = (p["eef_transforms_ref_frame_w_world"], p["eef_transforms"], lo, hi)
-        out.append(dict(start=p["problem_start"], goal=p["problem_end"],
-                        boxes=_boxes(cub[:, :3], cub[:, 3:]), tsr=tsr, n_obstacles=len(cub)))
+        out.append(
+            dict(
+                start=p["problem_start"],
+                goal=p["problem_end"],
+                boxes=_boxes(cub[:, :3], cub[:, 3:]),
+                tsr=tsr,
+                n_obstacles=len(cub),
+            )
+        )
     return out
 
 
@@ -89,8 +112,9 @@ PEN = np.array([[0.0, 0.0, 0.02 * i, 0.01] for i in range(9)], np.float32)
 
 def make_context(robot, coll, maze: bool):
     ee_frame = int(robot.links.parent_joint_indices[list(robot.links.names).index(EE_LINK)])
-    return UTILS.build_prrtc_collision_context(robot, coll, [],
-                                               attached_spheres=(ee_frame, PEN) if maze else None)
+    return UTILS.build_prrtc_collision_context(
+        robot, coll, [], attached_spheres=(ee_frame, PEN) if maze else None
+    )
 
 
 def tsr_constraint(robot, tsr):
@@ -102,8 +126,11 @@ def reference_error(robot, con, q) -> np.ndarray:
     """|d| of a TSR constraint at configurations q (B, dim), in JAX (pyroffi FK + jaxlie)."""
     link = list(robot.links.names).index(EE_LINK)
     T_ee = jaxlie.SE3(robot.forward_kinematics(jnp.asarray(q, jnp.float32))[:, link])
-    T = (jaxlie.SE3(jnp.asarray(con.reference)).inverse() @ T_ee
-         @ jaxlie.SE3(jnp.asarray(con.offset)).inverse())
+    T = (
+        jaxlie.SE3(jnp.asarray(con.reference)).inverse()
+        @ T_ee
+        @ jaxlie.SE3(jnp.asarray(con.offset)).inverse()
+    )
     x = jnp.concatenate((T.translation(), T.rotation().log()), axis=-1)
     d = x - jnp.clip(x, con.lower, con.upper)
     return np.asarray(jnp.linalg.norm(d, axis=-1))
@@ -127,10 +154,16 @@ def validate_path(robot, coll, con, path, boxes, tol, pen: bool) -> dict:
     path = np.asarray(path, np.float32)
     err = reference_error(robot, con, path)
     world = Box.from_center_and_half_lengths(boxes[:, :3], boxes[:, 12:15]) if len(boxes) else None
-    self_d = np.asarray(jax.vmap(lambda q: coll.compute_self_collision_distance(robot, q))(jnp.asarray(path)))
+    self_d = np.asarray(
+        jax.vmap(lambda q: coll.compute_self_collision_distance(robot, q))(jnp.asarray(path))
+    )
     min_d = float(self_d.min()) if self_d.size else np.inf
     if world is not None:
-        world_d = np.asarray(jax.vmap(lambda q: coll.compute_world_collision_distance(robot, q, world))(jnp.asarray(path)))
+        world_d = np.asarray(
+            jax.vmap(lambda q: coll.compute_world_collision_distance(robot, q, world))(
+                jnp.asarray(path)
+            )
+        )
         min_d = min(min_d, float(world_d.min()))
     if pen:
         link = list(robot.links.names).index(EE_LINK)
@@ -138,21 +171,31 @@ def validate_path(robot, coll, con, path, boxes, tol, pen: bool) -> dict:
         pts = np.asarray(jax.vmap(lambda t: jax.vmap(t.apply)(jnp.asarray(PEN[:, :3])))(T))
         min_d = min(min_d, box_clearance(pts.reshape(-1, 3), np.tile(PEN[:, 3], len(path)), boxes))
     gaps = np.linalg.norm(np.diff(path, axis=0), axis=1)
-    return dict(max_err=float(err.max()), on_manifold=bool(err.max() <= tol),
-                min_clearance=min_d, collision_free=bool(min_d >= -1e-4),
-                max_gap=float(gaps.max()) if gaps.size else 0.0)
+    return dict(
+        max_err=float(err.max()),
+        on_manifold=bool(err.max() <= tol),
+        min_clearance=min_d,
+        collision_free=bool(min_d >= -1e-4),
+        max_gap=float(gaps.max()) if gaps.size else 0.0,
+    )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--problems", choices=["plane", "line", "maze"], default="plane")
     ap.add_argument("--keep-orientation", action="store_true")
     ap.add_argument("--mode", choices=["mcvamp", "cprrtc"], default="mcvamp")
     ap.add_argument("--batch", action="store_true", help="solve the whole set in one batched call")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--max-iterations", type=int, default=2000, help="per block")
-    ap.add_argument("--num-new-samples", type=int, default=0,
-                    help="blocks per problem (default: 256 single, 64 batched; both measured best)")
+    ap.add_argument(
+        "--num-new-samples",
+        type=int,
+        default=0,
+        help="blocks per problem (default: 256 single, 64 batched; both measured best)",
+    )
     ap.add_argument("--granularity", type=int, default=16)
     ap.add_argument("--warps-per-problem", type=int, default=2, choices=[1, 2, 4])
     ap.add_argument("--max-nodes", type=int, default=200_000)
@@ -173,10 +216,20 @@ def main() -> None:
     step = 0.4 if maze else 1.0
     proj = PRRTC.ProjectionSettings(mode=args.mode, iters=20 if maze else 15)
     blocks = args.num_new_samples or (64 if args.batch else 256)
-    kw = dict(max_iterations=args.max_iterations, step_size=step, num_new_samples=blocks,
-              granularity=args.granularity, max_nodes=args.max_nodes, dynamic_domain=False,
-              min_vals=lo, max_vals=hi, collision_checker=args.collision_checker,
-              projection=proj, jit_trace=True, warps_per_problem=args.warps_per_problem)
+    kw = dict(
+        max_iterations=args.max_iterations,
+        step_size=step,
+        num_new_samples=blocks,
+        granularity=args.granularity,
+        max_nodes=args.max_nodes,
+        dynamic_domain=False,
+        min_vals=lo,
+        max_vals=hi,
+        collision_checker=args.collision_checker,
+        projection=proj,
+        jit_trace=True,
+        warps_per_problem=args.warps_per_problem,
+    )
 
     ctxs = [dict(base_ctx, world_boxes=p["boxes"]) for p in problems]
     cons = [[tsr_constraint(robot, p["tsr"])] for p in problems]
@@ -189,7 +242,9 @@ def main() -> None:
     records, results = [], []
     if args.batch:
         t0 = time.perf_counter_ns()
-        results = PRRTC.prrtc_plan_batch(starts, goals[:, None], collision_context=ctxs, constraints=cons, **kw)
+        results = PRRTC.prrtc_plan_batch(
+            starts, goals[:, None], collision_context=ctxs, constraints=cons, **kw
+        )
         batch_ns = time.perf_counter_ns() - t0
         times = [batch_ns] * len(problems)
     else:
@@ -197,19 +252,32 @@ def main() -> None:
         for i in range(len(problems)):
             t0 = time.perf_counter_ns()
             try:
-                results.append(PRRTC.prrtc_plan(starts[i], goals[i:i + 1], collision_context=ctxs[i],
-                                                constraints=cons[i], **kw))
-            except ValueError as e:   # seed not projectable: not planned (as McVAMP counts it)
+                results.append(
+                    PRRTC.prrtc_plan(
+                        starts[i],
+                        goals[i : i + 1],
+                        collision_context=ctxs[i],
+                        constraints=cons[i],
+                        **kw,
+                    )
+                )
+            except ValueError as e:  # seed not projectable: not planned (as McVAMP counts it)
                 print(f"problem {i}: {e}")
                 results.append(PRRTC.PRRTCResult(False, None, 0, 0, 0, float("inf"), 0.0))
             times.append(time.perf_counter_ns() - t0)
 
     n_bad = 0
     for i, (p, r, t) in enumerate(zip(problems, results, times)):
-        rec = dict(problem_number=i, success=bool(r.solved), solve_time_ns=int(t) if r.solved else 0,
-                   kernel_time_ns=int(r.kernel_time_ms * 1e6) if r.solved else 0,
-                   iterations=r.iterations, num_cuboid_obstacles=p["n_obstacles"],
-                   path_cost=r.cost if r.solved else 0.0, on_manifold=True)
+        rec = dict(
+            problem_number=i,
+            success=bool(r.solved),
+            solve_time_ns=int(t) if r.solved else 0,
+            kernel_time_ns=int(r.kernel_time_ms * 1e6) if r.solved else 0,
+            iterations=r.iterations,
+            num_cuboid_obstacles=p["n_obstacles"],
+            path_cost=r.cost if r.solved else 0.0,
+            on_manifold=True,
+        )
         if r.solved and args.validate:
             v = validate_path(robot, coll, cons[i][0], r.path, p["boxes"], proj.tol * 1.01, maze)
             rec.update(v)
@@ -222,9 +290,15 @@ def main() -> None:
     label = f"{args.problems}{'_ori' if args.keep_orientation else ''} {args.mode}{' batch' if args.batch else ''}"
     print(f"{label}: solved {len(solved)}/{len(records)}", end="")
     if args.batch:
-        print(f", batch wall {times[0] / 1e6:.1f} ms ({times[0] / 1e6 / len(records):.3f} ms/problem)", end="")
+        print(
+            f", batch wall {times[0] / 1e6:.1f} ms ({times[0] / 1e6 / len(records):.3f} ms/problem)",
+            end="",
+        )
     elif len(ms):
-        print(f", median {np.median(ms):.2f} ms (kernel {np.median(kms):.2f}), p95 {np.percentile(ms, 95):.2f} ms", end="")
+        print(
+            f", median {np.median(ms):.2f} ms (kernel {np.median(kms):.2f}), p95 {np.percentile(ms, 95):.2f} ms",
+            end="",
+        )
     if args.validate:
         print(f", invalid paths {n_bad}", end="")
     print()

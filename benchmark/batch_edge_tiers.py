@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evaluate_mbm_batched as M  # noqa: E402
 from pyroffi.collision._obstacles import create_collision_environment  # noqa: E402
 
-CONFIGS = {   # name: (collision_checker, warps_per_problem, edge_tier)
+CONFIGS = {  # name: (collision_checker, warps_per_problem, edge_tier)
     "binary W=2": ("binary", 2, None),
     "binary_coarse W=2": ("binary_coarse", 2, None),
     "traced thread W=1": ("traced_edge", 1, ("thread", 1)),
@@ -49,22 +49,40 @@ def main() -> None:
     args = ap.parse_args()
 
     robot, coll, lo, hi = M.load_robot_models(args.robot)
-    valid = [p for ps in M.load_robot_dataset(args.robot)["problems"].values() for p in ps if p.get("valid")]
+    valid = [
+        p
+        for ps in M.load_robot_dataset(args.robot)["problems"].values()
+        for p in ps
+        if p.get("valid")
+    ]
     probs = [valid[i] for i in np.linspace(0, len(valid) - 1, args.problems).astype(int)]
     cache = {}
     ctxs = []
     for p in probs:
         sig = M._environment_signature(p)
         if sig not in cache:
-            cache[sig] = M.PRRTC_UTILS.build_prrtc_collision_context(robot, coll, create_collision_environment(p))
+            cache[sig] = M.PRRTC_UTILS.build_prrtc_collision_context(
+                robot, coll, create_collision_environment(p)
+            )
         ctxs.append(cache[sig])
-    kw = dict(start_configs=np.asarray([p["start"] for p in probs], np.float32),
-              goal_configs=np.asarray([p["goals"] for p in probs], np.float32),
-              collision_context=ctxs, max_iterations=args.max_iterations,
-              step_size=M.STEP_SIZE_BY_ROBOT[args.robot], num_new_samples=args.num_new_samples,
-              max_nodes=args.max_nodes, min_vals=lo, max_vals=hi)
-    print(f"{args.robot}: {len(probs)} problems in one batch, {len(cache)} distinct worlds", flush=True)
-    print(f"| config | solved | batch kernel (makespan) | per-problem median | call wall |\n|---|---|---|---|---|")
+    kw = dict(
+        start_configs=np.asarray([p["start"] for p in probs], np.float32),
+        goal_configs=np.asarray([p["goals"] for p in probs], np.float32),
+        collision_context=ctxs,
+        max_iterations=args.max_iterations,
+        step_size=M.STEP_SIZE_BY_ROBOT[args.robot],
+        num_new_samples=args.num_new_samples,
+        max_nodes=args.max_nodes,
+        min_vals=lo,
+        max_vals=hi,
+    )
+    print(
+        f"{args.robot}: {len(probs)} problems in one batch, {len(cache)} distinct worlds",
+        flush=True,
+    )
+    print(
+        f"| config | solved | batch kernel (makespan) | per-problem median | call wall |\n|---|---|---|---|---|"
+    )
     for name in args.configs.split(","):
         checker, warps, tier = CONFIGS[name]
         extra = dict(collision_checker=checker, warps_per_problem=warps)
@@ -72,7 +90,7 @@ def main() -> None:
             extra["edge_tier"] = tier
         try:
             t0 = time.perf_counter()
-            M.PRRTC.prrtc_plan_batch(**kw, **extra)                       # warm-up (and build)
+            M.PRRTC.prrtc_plan_batch(**kw, **extra)  # warm-up (and build)
             build = time.perf_counter() - t0
             t0 = time.perf_counter()
             rs = M.PRRTC.prrtc_plan_batch(**kw, **extra)
@@ -81,8 +99,11 @@ def main() -> None:
             print(f"| {name} | failed: {str(e).splitlines()[-1][:120]} | | | |", flush=True)
             continue
         k = np.array([r.kernel_time_ms for r in rs])
-        print(f"| {name} | {sum(r.solved for r in rs)}/{len(rs)} | {k.max():.1f} ms | {np.median(k):.2f} ms | "
-              f"{wall * 1e3:.0f} ms (first call {build:.0f} s) |", flush=True)
+        print(
+            f"| {name} | {sum(r.solved for r in rs)}/{len(rs)} | {k.max():.1f} ms | {np.median(k):.2f} ms | "
+            f"{wall * 1e3:.0f} ms (first call {build:.0f} s) |",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

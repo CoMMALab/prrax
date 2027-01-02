@@ -38,7 +38,12 @@ from pyroffi.collision._obstacles import create_collision_environment
 from pyroffi.collision._robot_collision import RobotCollisionSpherized
 
 from prrax.jax import prrtc_plan
-from prrax.jax.utils import load_vamp_problem, build_prrtc_collision_context, config_collision_report, timed_prrtc_solve
+from prrax.jax.utils import (
+    load_vamp_problem,
+    build_prrtc_collision_context,
+    config_collision_report,
+    timed_prrtc_solve,
+)
 
 
 # Resources ship inside the checked-out pyroffi alongside this repo.
@@ -124,7 +129,7 @@ def main():
         type=float,
         default=0.005,
         help="Safety margin (m) for the differentiable checker. Must stay below "
-             "the start/goal clearance or the roots themselves get rejected.",
+        "the start/goal clearance or the roots themselves get rejected.",
     )
     parser.add_argument("--no-jit-trace", action="store_false", dest="jit_trace", default=True)
     args = parser.parse_args()
@@ -245,8 +250,10 @@ def main():
             print(f"Phase B (coarse+cooperative vs flat binary): {base / cb:.2f}x per check.")
         if ca and cb and np.isfinite(ca) and np.isfinite(cb):
             print(f"Phase B vs Phase A:                          {ca / cb:.2f}x.")
-    print("\nNote: iteration counts differ by checker due to the parallel race; that is "
-          "expected and is why per-iteration cost is the comparison metric.")
+    print(
+        "\nNote: iteration counts differ by checker due to the parallel race; that is "
+        "expected and is why per-iteration cost is the comparison metric."
+    )
     print("\nDone.")
 
 

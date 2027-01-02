@@ -28,13 +28,9 @@
 /**
  * Compute squared L2 distance between two configurations.
  */
-__device__ __forceinline__ float dist_sq_to_config(
-    const float* __restrict__ tree_configs,
-    int node_idx,
-    int dim,
-    int max_nodes,
-    const float* __restrict__ query_ptr
-) {
+__device__ __forceinline__ float dist_sq_to_config(const float* __restrict__ tree_configs,
+                                                   int node_idx, int dim, int max_nodes,
+                                                   const float* __restrict__ query_ptr) {
     float dist = 0.0f;
     for (int d = 0; d < dim; d++) {
         float diff = tree_configs[d * max_nodes + node_idx] - query_ptr[d];
@@ -76,7 +72,7 @@ __device__ __forceinline__ void block_reduce_min_float(float& val) {
     int tid = threadIdx.x;
     sdata[tid] = val;
     __syncthreads();
-    
+
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (tid < s) {
             sdata[tid] = fminf(sdata[tid], sdata[tid + s]);

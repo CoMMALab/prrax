@@ -35,7 +35,9 @@ def random_boxes(n, rng, lo=(0.3, -0.8, 0.0), hi=(1.0, 0.8, 1.2)):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("urdf")
     ap.add_argument("--srdf", help="self-collision exclusions (default: none)")
     ap.add_argument("--boxes", type=int, default=8)
@@ -50,7 +52,7 @@ def main():
     print(f"{a.urdf}: {len(ctx['sphere_link_idx'])} spheres, {len(ctx['self_pairs'])} self pairs")
 
     t = time.perf_counter()
-    name = gb.planner_targets(ctx, ())[3]   # PrraxCcFfi of this robot's build
+    name = gb.planner_targets(ctx, ())[3]  # PrraxCcFfi of this robot's build
     print(f"build {time.perf_counter() - t:.1f} s")
 
     rng = np.random.default_rng(a.seed)
@@ -58,20 +60,30 @@ def main():
     hi = np.asarray(robot.joints.upper_limits, np.float32)
     lo, hi = np.where(np.isfinite(lo), lo, -np.pi), np.where(np.isfinite(hi), hi, np.pi)
     q = jnp.asarray(rng.uniform(lo, hi, (a.batch, len(lo))).astype(np.float32))
-    world = [jnp.zeros(4), jnp.zeros(7), jnp.asarray(random_boxes(a.boxes, rng).reshape(-1)), jnp.zeros(6)]
+    world = [
+        jnp.zeros(4),
+        jnp.zeros(7),
+        jnp.asarray(random_boxes(a.boxes, rng).reshape(-1)),
+        jnp.zeros(6),
+    ]
     counts = jnp.asarray([0, 0, a.boxes, 0], jnp.float32)
 
     hits = {}
     for mode, label in ((0, "binary (traced)"), (1, "differentiable")):
-        f = jax.jit(lambda q, mode=mode: jax.ffi.ffi_call(name, jax.ShapeDtypeStruct((a.batch,), jnp.int32))(
-            q, *world, counts, mode=np.int32(mode)))
+        f = jax.jit(
+            lambda q, mode=mode: jax.ffi.ffi_call(
+                name, jax.ShapeDtypeStruct((a.batch,), jnp.int32)
+            )(q, *world, counts, mode=np.int32(mode))
+        )
         hits[mode] = np.asarray(jax.block_until_ready(f(q)))
         ts = []
         for _ in range(20):
             t = time.perf_counter()
             jax.block_until_ready(f(q))
             ts.append(time.perf_counter() - t)
-        print(f"{label:16s}: {np.median(ts) * 1e3:7.3f} ms at B={a.batch}, {hits[mode].mean():.3f} in collision")
+        print(
+            f"{label:16s}: {np.median(ts) * 1e3:7.3f} ms at B={a.batch}, {hits[mode].mean():.3f} in collision"
+        )
 
     bad = int((hits[0] != hits[1]).sum())
     print(f"verdict mismatches: {bad} / {a.batch}")

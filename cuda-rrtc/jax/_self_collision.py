@@ -14,11 +14,14 @@ import numpy as np
 def _quat_to_rot(q: np.ndarray) -> np.ndarray:
     """Convert [qw, qx, qy, qz] quaternion to 3x3 float64 rotation matrix."""
     w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
-    return np.array([
-        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-    ], dtype=np.float64)
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
 
 
 def _rot_axis_batch(axis: np.ndarray, angle: np.ndarray) -> np.ndarray:
@@ -60,7 +63,7 @@ def parse_srdf_disabled_pairs(srdf: str | Path) -> set[frozenset[str]]:
 def _extract_robot_kinematics(robot) -> dict[str, Any]:
     """Extract fixed parent transforms, twists, joint tree, and actuated limits from pk.Robot."""
     pt = np.asarray(robot.joints.parent_transforms, dtype=np.float64)  # (J, 7) wxyz_xyz
-    tw = np.asarray(robot.joints.twists, dtype=np.float64)             # (J, 6) [v, w]
+    tw = np.asarray(robot.joints.twists, dtype=np.float64)  # (J, 6) [v, w]
     parents = np.asarray(robot.joints.parent_indices, dtype=np.int32)
     act_idx = np.asarray(robot.joints.actuated_indices, dtype=np.int32)
     mimic_act = np.asarray(robot.joints.mimic_act_indices, dtype=np.int32)
@@ -71,7 +74,11 @@ def _extract_robot_kinematics(robot) -> dict[str, Any]:
     link_pj = np.asarray(robot.links.parent_joint_indices, dtype=np.int32)
 
     J = len(parents)
-    R0 = np.stack([_quat_to_rot(pt[j, :4]) for j in range(J)], axis=0) if J > 0 else np.zeros((0, 3, 3))
+    R0 = (
+        np.stack([_quat_to_rot(pt[j, :4]) for j in range(J)], axis=0)
+        if J > 0
+        else np.zeros((0, 3, 3))
+    )
     t0 = pt[:, 4:7].copy() if J > 0 else np.zeros((0, 3))
 
     # Classify each joint: 'revolute', 'prismatic', or 'fixed'
@@ -104,9 +111,18 @@ def _extract_robot_kinematics(robot) -> dict[str, Any]:
             ctrl_off[j] = mimic_off[j]
 
     return dict(
-        R0=R0, t0=t0, parents=parents, jtype=jtype, axis=axis,
-        ctrl_act=ctrl_act, ctrl_mul=ctrl_mul, ctrl_off=ctrl_off,
-        lo=lo, hi=hi, link_pj=link_pj, link_names=list(robot.links.names),
+        R0=R0,
+        t0=t0,
+        parents=parents,
+        jtype=jtype,
+        axis=axis,
+        ctrl_act=ctrl_act,
+        ctrl_mul=ctrl_mul,
+        ctrl_off=ctrl_off,
+        lo=lo,
+        hi=hi,
+        link_pj=link_pj,
+        link_names=list(robot.links.names),
     )
 
 
@@ -121,7 +137,9 @@ def _joint_chain(kin: dict[str, Any], link_idx: int) -> list[int]:
     return ch
 
 
-def _eval_joint_chain(kin: dict[str, Any], chain: list[int], q_vals: np.ndarray, act_to_col: dict[int, int]):
+def _eval_joint_chain(
+    kin: dict[str, Any], chain: list[int], q_vals: np.ndarray, act_to_col: dict[int, int]
+):
     """Evaluate (R, p) of `chain` at batch `q_vals` (N, m) in the LCA frame."""
     N = q_vals.shape[0]
     R = np.broadcast_to(np.eye(3, dtype=np.float64), (N, 3, 3)).copy()
@@ -143,7 +161,9 @@ def _eval_joint_chain(kin: dict[str, Any], chain: list[int], q_vals: np.ndarray,
     return R, p
 
 
-def _chain_reach_sphere(kin: dict[str, Any], chain: list[int], centers: np.ndarray, radii: np.ndarray):
+def _chain_reach_sphere(
+    kin: dict[str, Any], chain: list[int], centers: np.ndarray, radii: np.ndarray
+):
     """Exact conservative reachability sphere (anchor_in_LCA, max_radius) for all spheres on `chain`.
     Every point on every sphere on `chain` is guaranteed to lie within `max_radius` of `anchor_in_LCA`
     for ALL joint angles in [lo, hi]."""
@@ -282,7 +302,7 @@ def _prove_link_pair_separated(
             if jtype[j] == "prismatic":
                 L_base[col] += mul * 1.0
             else:
-                suffix = float(seg[idx + 1:].sum()) if idx + 1 < n_c else 0.0
+                suffix = float(seg[idx + 1 :].sum()) if idx + 1 < n_c else 0.0
                 L_base[col] += mul * suffix
                 coeff_arr[col] += mul
 
@@ -294,7 +314,9 @@ def _prove_link_pair_separated(
     rbi = float(np.max(np.linalg.norm(ci - cbi, axis=1) + ri))
     cbj = 0.5 * (cj.min(axis=0) + cj.max(axis=0))
     rbj = float(np.max(np.linalg.norm(cj - cbj, axis=1) + rj))
-    L_coarse = L_base + L_ri_coeff * float(np.linalg.norm(cbi)) + L_rj_coeff * float(np.linalg.norm(cbj))
+    L_coarse = (
+        L_base + L_ri_coeff * float(np.linalg.norm(cbi)) + L_rj_coeff * float(np.linalg.norm(cbj))
+    )
 
     boxes_lo = lo[None, :].copy()
     boxes_hi = hi[None, :].copy()
@@ -320,8 +342,12 @@ def _prove_link_pair_separated(
         split_d = np.argmax(h * L_coarse[None, :], axis=1)
         idx = np.arange(len(boxes_lo))
         m_val = 0.5 * (boxes_lo[idx, split_d] + boxes_hi[idx, split_d])
-        lo1 = boxes_lo.copy(); hi1 = boxes_hi.copy(); hi1[idx, split_d] = m_val
-        lo2 = boxes_lo.copy(); hi2 = boxes_hi.copy(); lo2[idx, split_d] = m_val
+        lo1 = boxes_lo.copy()
+        hi1 = boxes_hi.copy()
+        hi1[idx, split_d] = m_val
+        lo2 = boxes_lo.copy()
+        hi2 = boxes_hi.copy()
+        lo2[idx, split_d] = m_val
         boxes_lo = np.concatenate([lo1, lo2], axis=0)
         boxes_hi = np.concatenate([hi1, hi2], axis=0)
 
@@ -372,8 +398,12 @@ def _prove_link_pair_separated(
         split_d = np.argmax(h * L_split[None, :], axis=1)
         idx = np.arange(len(active_lo))
         m_val = 0.5 * (active_lo[idx, split_d] + active_hi[idx, split_d])
-        lo1 = active_lo.copy(); hi1 = active_hi.copy(); hi1[idx, split_d] = m_val
-        lo2 = active_lo.copy(); hi2 = active_hi.copy(); lo2[idx, split_d] = m_val
+        lo1 = active_lo.copy()
+        hi1 = active_hi.copy()
+        hi1[idx, split_d] = m_val
+        lo2 = active_lo.copy()
+        hi2 = active_hi.copy()
+        lo2[idx, split_d] = m_val
         active_lo = np.concatenate([lo1, lo2], axis=0)
         active_hi = np.concatenate([hi1, hi2], axis=0)
 
@@ -419,7 +449,9 @@ def generate_coarse_srdf(
         fine_disabled = parse_srdf_disabled_pairs(fine_srdf_path) if fine_srdf_path else set()
 
         # Also infer disabled pairs from active_idx_i/j vs all link pairs
-        active_set = {frozenset((link_names[int(i)], link_names[int(j)])) for i, j in zip(act_i, act_j)}
+        active_set = {
+            frozenset((link_names[int(i)], link_names[int(j)])) for i, j in zip(act_i, act_j)
+        }
         n_links = len(link_names)
         all_disabled = set(fine_disabled)
         for i in range(n_links):
@@ -460,7 +492,9 @@ def generate_coarse_srdf(
         lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<robot name="coarse_srdf">']
         for pair in sorted(tuple(sorted(p)) for p in all_disabled):
             reason = "ProvablyUnreachable" if pair in newly_masked_links else "FineSRDF"
-            lines.append(f'  <disable_collisions link1="{pair[0]}" link2="{pair[1]}" reason="{reason}"/>')
+            lines.append(
+                f'  <disable_collisions link1="{pair[0]}" link2="{pair[1]}" reason="{reason}"/>'
+            )
         lines.append("</robot>\n")
         xml_str = "\n".join(lines)
 

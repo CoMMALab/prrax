@@ -27,8 +27,12 @@ from prrax.jax import _grim_build, _mantis_algorithms as algs  # noqa: E402
 from prrax.jax.prrtc import _pack_worlds  # noqa: E402
 
 FAR = 1e4
-DUMMY = {0: [FAR, FAR, FAR, 0.0], 1: [FAR, FAR, FAR, FAR, FAR, FAR, 0.0],
-         2: [FAR, FAR, FAR, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], 3: [0, 0, 1, 0, 0, -FAR]}
+DUMMY = {
+    0: [FAR, FAR, FAR, 0.0],
+    1: [FAR, FAR, FAR, FAR, FAR, FAR, 0.0],
+    2: [FAR, FAR, FAR, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+    3: [0, 0, 1, 0, 0, -FAR],
+}
 
 KERNELS = r"""
 #include <cstdio>
@@ -256,13 +260,18 @@ int main(int argc, char** argv) {   // dir n_wp ms mc mb mh reps
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--robot", default="panda", choices=["panda", "fetch", "baxter"])
-    ap.add_argument("--problems", type=int, default=64, help="MBM problems (worlds), spread over the sets")
+    ap.add_argument(
+        "--problems", type=int, default=64, help="MBM problems (worlds), spread over the sets"
+    )
     ap.add_argument("--edges", type=int, default=256, help="random edges per problem")
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--arch", default="sm_86")
-    ap.add_argument("--tiers", default="warp:1:1:shared,warp:32:4:global,block:32:4:global",
-                    help="cooperative mantis tiers of the fully traced step, comma separated "
-                         "tier:P:warps per block:shared|global scratch ('' for thread tier only)")
+    ap.add_argument(
+        "--tiers",
+        default="warp:1:1:shared,warp:32:4:global,block:32:4:global",
+        help="cooperative mantis tiers of the fully traced step, comma separated "
+        "tier:P:warps per block:shared|global scratch ('' for thread tier only)",
+    )
     args = ap.parse_args()
 
     robot, coll, lo, hi = M.load_robot_models(args.robot)
@@ -270,24 +279,32 @@ def main() -> None:
     valid = [p for ps in data.values() for p in ps if p.get("valid", False)]
     pick = [valid[i] for i in np.linspace(0, len(valid) - 1, args.problems).astype(int)]
     from pyroffi.collision._obstacles import create_collision_environment
-    ctxs = [M.PRRTC_UTILS.build_prrtc_collision_context(robot, coll, create_collision_environment(p)) for p in pick]
+
+    ctxs = [
+        M.PRRTC_UTILS.build_prrtc_collision_context(robot, coll, create_collision_environment(p))
+        for p in pick
+    ]
     *worlds, counts = _pack_worlds(ctxs)
     worlds = [w.copy() for w in worlds]
-    for k, w in enumerate(worlds):                       # padding: out of reach
+    for k, w in enumerate(worlds):  # padding: out of reach
         for i in range(len(ctxs)):
-            w[i, counts[i, k]:] = DUMMY[k]
+            w[i, counts[i, k] :] = DUMMY[k]
     mx = [w.shape[1] if counts[:, k].max() > 0 else 0 for k, w in enumerate(worlds)]
 
     from pyroffi import _grim
+
     _grim.ensure_importable()
     import mantis
     from grim.motion import _build
+
     ctx = ctxs[0]
     mr = _grim.motion_robot(robot)
     t = {k: np.asarray(ctx[k]) for k in _grim_build.ROBOT_KEYS}
     link = t["sphere_link_idx"].reshape(-1).astype(int)
-    rows = tuple((mr.joint_names[j] if j >= 0 else None, tuple(map(float, c)), float(r))
-                 for j, c, r in zip(link, t["sphere_local"].reshape(-1, 3), t["sphere_radius"].reshape(-1)))
+    rows = tuple(
+        (mr.joint_names[j] if j >= 0 else None, tuple(map(float, c)), float(r))
+        for j, c, r in zip(link, t["sphere_local"].reshape(-1, 3), t["sphere_radius"].reshape(-1))
+    )
     pairs = tuple(map(tuple, t["self_pairs"].reshape(-1, 2).astype(int)))
     pairs = tuple((i, j) for i, j in pairs if 0 <= i < len(rows) and 0 <= j < len(rows))
 
@@ -297,30 +314,73 @@ def main() -> None:
         urdf = tmp / "robot.urdf"
         urdf.write_text(_build.kinematic_urdf(mr.urdf_xml))
         model = mantis.Robot(urdf, name="prrax_edge")
-        opts = dict(rows=rows, pairs=pairs, n_spheres=mx[0], n_capsules=mx[1], n_boxes=mx[2], n_halfspaces=mx[3])
+        opts = dict(
+            rows=rows,
+            pairs=pairs,
+            n_spheres=mx[0],
+            n_capsules=mx[1],
+            n_boxes=mx[2],
+            n_halfspaces=mx[3],
+        )
         clink = t["coarse_sphere_link_idx"].reshape(-1).astype(int)
-        crows = tuple((mr.joint_names[j] if j >= 0 else None, tuple(map(float, c)), float(r)) for j, c, r in
-                      zip(clink, t["coarse_sphere_local"].reshape(-1, 3), t["coarse_sphere_radius"].reshape(-1)))
+        crows = tuple(
+            (mr.joint_names[j] if j >= 0 else None, tuple(map(float, c)), float(r))
+            for j, c, r in zip(
+                clink,
+                t["coarse_sphere_local"].reshape(-1, 3),
+                t["coarse_sphere_radius"].reshape(-1),
+            )
+        )
         cpairs = tuple(map(tuple, t["coarse_self_pairs"].reshape(-1, 2).astype(int)))
         copts = dict(opts, rows=crows, pairs=cpairs)
+
         def build(variant, flags=()):
-            (tmp / "edge_traced.cuh").write_text(mantis.generate(model, {algs.edge_margin(): opts, algs.coarse_margins(): copts},
-                                                                 variants=[mantis.Variant("thread")] + (
-                                                                     [variant] if variant.tier != "thread" else []),
-                                                                 name="prrax_edge"))
+            (tmp / "edge_traced.cuh").write_text(
+                mantis.generate(
+                    model,
+                    {algs.edge_margin(): opts, algs.coarse_margins(): copts},
+                    variants=[mantis.Variant("thread")]
+                    + ([variant] if variant.tier != "thread" else []),
+                    name="prrax_edge",
+                )
+            )
             exe = tmp / f"bench_{len(list(tmp.glob('bench_*')))}"
-            subprocess.run(["nvcc", "-O3", f"-arch={args.arch}", "-std=c++17", "--extended-lambda",
-                            "-DGRIM_SOLVE_N_BUCKETS(X)=X(1)", f"-DMAX_JOINTS={mr.n_joints}",
-                            f"-DMAX_ACT={max(mr.n_act, 6)}", "-DMAX_EE=1", *flags, f"-I{tmp}",
-                            *[f"-I{d}" for d in inc], str(tmp / "bench.cu"), "-o", str(exe)], check=True)
+            subprocess.run(
+                [
+                    "nvcc",
+                    "-O3",
+                    f"-arch={args.arch}",
+                    "-std=c++17",
+                    "--extended-lambda",
+                    "-DGRIM_SOLVE_N_BUCKETS(X)=X(1)",
+                    f"-DMAX_JOINTS={mr.n_joints}",
+                    f"-DMAX_ACT={max(mr.n_act, 6)}",
+                    "-DMAX_EE=1",
+                    *flags,
+                    f"-I{tmp}",
+                    *[f"-I{d}" for d in inc],
+                    str(tmp / "bench.cu"),
+                    "-o",
+                    str(exe),
+                ],
+                check=True,
+            )
             return exe
 
         (tmp / "prrax_gen.cuh").write_text(_grim_build.prrax_header(ctx))
         (tmp / "grim_robot_gen.cuh").write_text(_build.robot_header(mr, _build.Problem(), True))
-        gather = "".join(f"qm[{i}] = a[{mr.actuated_names.index(n)}]; dm[{i}] = d[{mr.actuated_names.index(n)}]; "
-                         for i, n in enumerate(model.joint_names))
-        gatherq = "".join(f"qm[{i}] = q[{mr.actuated_names.index(n)}]; " for i, n in enumerate(model.joint_names))
-        (tmp / "bench.cu").write_text(KERNELS.replace("GATHERQ", gatherq).replace("GATHER", gather).replace("DIM", str(mr.n_act)))
+        gather = "".join(
+            f"qm[{i}] = a[{mr.actuated_names.index(n)}]; dm[{i}] = d[{mr.actuated_names.index(n)}]; "
+            for i, n in enumerate(model.joint_names)
+        )
+        gatherq = "".join(
+            f"qm[{i}] = q[{mr.actuated_names.index(n)}]; " for i, n in enumerate(model.joint_names)
+        )
+        (tmp / "bench.cu").write_text(
+            KERNELS.replace("GATHERQ", gatherq)
+            .replace("GATHER", gather)
+            .replace("DIM", str(mr.n_act))
+        )
         kdir = Path(_build.__file__).parent / "kernels"
         inc = sorted({str(p.parent) for p in kdir.rglob("*.cuh")})
 
@@ -332,46 +392,77 @@ def main() -> None:
         dirs = rng.normal(size=q0.shape)
         dq = (dirs / np.linalg.norm(dirs, axis=1, keepdims=True) * step).astype(np.float32)
         prob = np.repeat(np.arange(args.problems), args.edges).astype(np.int32)
-        for name, arr in (("q0", q0), ("dq", dq), ("prob", prob), ("ws", worlds[0]), ("wc", worlds[1]),
-                          ("wb", worlds[2]), ("wh", worlds[3]), ("counts", counts.astype(np.int32))):
+        for name, arr in (
+            ("q0", q0),
+            ("dq", dq),
+            ("prob", prob),
+            ("ws", worlds[0]),
+            ("wc", worlds[1]),
+            ("wb", worlds[2]),
+            ("wh", worlds[3]),
+            ("counts", counts.astype(np.int32)),
+        ):
             np.ascontiguousarray(arr).tofile(tmp / name)
         n_wp = int(np.ceil(step * 32))
-        perm = [mr.actuated_names.index(nm) for nm in model.joint_names]      # mantis's joint order
+        perm = [mr.actuated_names.index(nm) for nm in model.joint_names]  # mantis's joint order
         np.ascontiguousarray(q0[:, perm]).tofile(tmp / "q0m")
         np.ascontiguousarray(dq[:, perm]).tofile(tmp / "dqm")
         ((np.arange(n_wp) + 1) / n_wp).astype(np.float32).tofile(tmp / "tarr")
-        run = lambda exe: subprocess.run([str(exe), str(tmp), str(n_wp), *map(str, mx), str(args.reps)],
-                                         check=True, capture_output=True, text=True).stdout.split("\n")
+        run = lambda exe: subprocess.run(
+            [str(exe), str(tmp), str(n_wp), *map(str, mx), str(args.reps)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\n")
         out = run(build(mantis.Variant("thread")))
         coop = []
         for spec in tiers:
             tier, P, warps, where = spec.split(":")
             P, warps = int(P), int(warps)
             v = mantis.Variant(tier, 32 * warps if tier == "block" else 1, problems=P)
-            flags = (f"-DCOOP", f"-DCOOP_FN=prrax_edge_margin_{tier}", f"-DCOOP_P={P}", f"-DCOOP_WARPS={warps}",
-                     f"-DCOOP_BLOCK={int(tier == 'block')}", f"-DCOOP_SHARED={int(where == 'shared')}")
+            flags = (
+                f"-DCOOP",
+                f"-DCOOP_FN=prrax_edge_margin_{tier}",
+                f"-DCOOP_P={P}",
+                f"-DCOOP_WARPS={warps}",
+                f"-DCOOP_BLOCK={int(tier == 'block')}",
+                f"-DCOOP_SHARED={int(where == 'shared')}",
+            )
             try:
                 lines = [l for l in run(build(v, flags)) if l.startswith("3 ")]
             except subprocess.CalledProcessError as e:
-                print(f"{spec}: {(e.stdout or '')[-300:]} {(e.stderr or '')[-300:]}", file=sys.stderr)
+                print(
+                    f"{spec}: {(e.stdout or '')[-300:]} {(e.stderr or '')[-300:]}", file=sys.stderr
+                )
                 lines = []
             coop += [(spec, l) for l in lines] or [(spec, "failed")]
 
-    print(f"{args.robot}: {args.problems} worlds (max spheres/capsules/boxes/halfspaces {mx}), "
-          f"{n_e} edges x {n_wp} waypoints, {len(rows)} spheres, {len(pairs)} self pairs")
-    names = ("loops, flat (binary)", "loops, coarse (binary_coarse)", "fully traced",
-             "traced coarse pre-pass + fine loops")
+    print(
+        f"{args.robot}: {args.problems} worlds (max spheres/capsules/boxes/halfspaces {mx}), "
+        f"{n_e} edges x {n_wp} waypoints, {len(rows)} spheres, {len(pairs)} self pairs"
+    )
+    names = (
+        "loops, flat (binary)",
+        "loops, coarse (binary_coarse)",
+        "fully traced",
+        "traced coarse pre-pass + fine loops",
+    )
     for line in filter(None, out):
         mode, ms, hits, diff, n, regs = line.split()
-        print(f"  {names[int(mode)] + ', thread tier' if mode == '2' else names[int(mode)]:40s} {float(ms):8.3f} ms  "
-              f"{float(ms) * 1e6 / int(n):7.1f} ns/waypoint  hits {int(hits) / int(n):.1%}  differing from flat {diff}  "
-              f"regs {regs}")
+        print(
+            f"  {names[int(mode)] + ', thread tier' if mode == '2' else names[int(mode)]:40s} {float(ms):8.3f} ms  "
+            f"{float(ms) * 1e6 / int(n):7.1f} ns/waypoint  hits {int(hits) / int(n):.1%}  differing from flat {diff}  "
+            f"regs {regs}"
+        )
     for spec, line in coop:
         if line == "failed":
-            print(f"  fully traced, {spec:26s} failed"); continue
+            print(f"  fully traced, {spec:26s} failed")
+            continue
         _, ms, hits, diff, n, regs, shm = line.split()
-        print(f"  fully traced, {spec:26s} {float(ms):8.3f} ms  {float(ms) * 1e6 / int(n):7.1f} ns/waypoint  "
-              f"hits {int(hits) / int(n):.1%}  differing from flat {diff}  regs {regs}  smem {int(shm) // 1024} KB")
+        print(
+            f"  fully traced, {spec:26s} {float(ms):8.3f} ms  {float(ms) * 1e6 / int(n):7.1f} ns/waypoint  "
+            f"hits {int(hits) / int(n):.1%}  differing from flat {diff}  regs {regs}  smem {int(shm) // 1024} KB"
+        )
 
 
 if __name__ == "__main__":

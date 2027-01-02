@@ -22,3 +22,11 @@ prrax = ["CUDA/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["mcvamp", "pRRTC"]
+
+[tool.ruff.format]
+quote-style = "double"

@@ -1,0 +1,14 @@
+# CUDA sources in cuda-rrtc/CUDA. Run: clang-format -i cuda-rrtc/CUDA/*.cu cuda-rrtc/CUDA/*.cuh
+BasedOnStyle: Google
+IndentWidth: 4
+ColumnLimit: 100
+AccessModifierOffset: -2
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+DerivePointerAlignment: false
+PointerAlignment: Left
+IncludeBlocks: Preserve
+SortIncludes: Never
+ReflowComments: false
+AlignTrailingComments: true

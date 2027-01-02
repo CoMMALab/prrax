@@ -26,20 +26,31 @@ def test_prrtc(warps: int) -> None:
     hi = jnp.asarray(robot.joints.upper_limits, jnp.float32)
     start = np.asarray(problem["start"], np.float32)
     goal = np.asarray(problem["goals"][0], np.float32)
-    kw = dict(max_iterations=5000, step_size=0.5, num_new_samples=64, dynamic_domain=False,
-              min_vals=lo, max_vals=hi, warps_per_problem=warps)
+    kw = dict(
+        max_iterations=5000,
+        step_size=0.5,
+        num_new_samples=64,
+        dynamic_domain=False,
+        min_vals=lo,
+        max_vals=hi,
+        warps_per_problem=warps,
+    )
 
     def collision_free(path) -> bool:
         q = jnp.asarray(path, jnp.float32)
         d = min(float(np.min(coll.compute_self_collision_distance(robot, x))) for x in q)
         for obs in obstacles:
-            d = min(d, min(float(np.min(coll.compute_world_collision_distance(robot, x, obs))) for x in q))
-        return d > -1e-3   # spherized model: VAMP-valid roots can overlap by < 1 mm
+            d = min(
+                d,
+                min(float(np.min(coll.compute_world_collision_distance(robot, x, obs))) for x in q),
+            )
+        return d > -1e-3  # spherized model: VAMP-valid roots can overlap by < 1 mm
 
     r = prrtc_plan(start, goal[None], collision_context=ctx, **kw)
     assert r.solved and collision_free(r.path)
     assert np.allclose(r.path[0], start, atol=1e-4) and np.allclose(r.path[-1], goal, atol=1e-4)
 
-    rs = prrtc_plan_batch(np.stack([start] * 4), np.stack([goal[None]] * 4),
-                          collision_context=[ctx] * 4, **kw)
+    rs = prrtc_plan_batch(
+        np.stack([start] * 4), np.stack([goal[None]] * 4), collision_context=[ctx] * 4, **kw
+    )
     assert all(r.solved and collision_free(r.path) for r in rs)

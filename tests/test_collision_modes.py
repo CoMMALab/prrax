@@ -21,6 +21,6 @@ def test_collision_modes_agree() -> None:
     lo, hi = np.asarray(robot.joints.lower_limits), np.asarray(robot.joints.upper_limits)
     q = np.random.default_rng(0).uniform(lo, hi, (4096, lo.size)).astype(np.float32)
     ref = config_in_collision(ctx, q, collision_checker="binary")
-    assert 0.05 < ref.mean() < 0.95          # the sample hits both verdicts
+    assert 0.05 < ref.mean() < 0.95  # the sample hits both verdicts
     for mode in ("binary_coarse", "binary_coarse_coop"):
         assert (config_in_collision(ctx, q, collision_checker=mode) == ref).all(), mode

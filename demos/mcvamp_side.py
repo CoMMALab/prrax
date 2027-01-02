@@ -10,6 +10,7 @@ import numpy as np
 
 try:
     import vamp
+
     AVAILABLE = hasattr(vamp, "ConstraintSettings")
 except ImportError:
     vamp, AVAILABLE = None, False
@@ -19,10 +20,17 @@ class McVamp:
     """knobs: ConstraintSettings fields for planning (None: McVAMP's defaults). simplify_rounds:
     simplify's max_iterations (None: McVAMP's default; 0: no simplification)."""
 
-    def __init__(self, range_: float, max_iterations: int, seed_iterations: int, knobs: dict | None = None,
-                 simplify_rounds: int | None = None):
+    def __init__(
+        self,
+        range_: float,
+        max_iterations: int,
+        seed_iterations: int,
+        knobs: dict | None = None,
+        simplify_rounds: int | None = None,
+    ):
         self.module, self.plan, self.plan_settings, self.simp_settings = (
-            vamp.configure_robot_and_planner_with_kwargs("panda", "rrtc"))
+            vamp.configure_robot_and_planner_with_kwargs("panda", "rrtc")
+        )
         if simplify_rounds is not None:
             self.simp_settings.max_iterations = int(simplify_rounds)
         self.plan_settings.range = range_
@@ -59,13 +67,35 @@ class McVamp:
             return dict(status="not planned (seed projection failed)")
         if not (m.validate(s, env) and m.validate(g, env)):
             return dict(status="not planned (seed in collision)")
-        r = self.plan(s, g, env, self.plan_settings, sampler, constraints=cons, constraint_settings=self.settings)
+        r = self.plan(
+            s,
+            g,
+            env,
+            self.plan_settings,
+            sampler,
+            constraints=cons,
+            constraint_settings=self.settings,
+        )
         if not r.solved:
-            return dict(status=f"no path after {r.iterations} iterations", plan_ms=r.nanoseconds / 1e6)
+            return dict(
+                status=f"no path after {r.iterations} iterations", plan_ms=r.nanoseconds / 1e6
+            )
         simple, simp_ms = r, 0.0
         if self.simp_settings.max_iterations > 0 and len(r.path) > simplify_min:
-            simple = m.simplify(r.path, env, self.simp_settings, sampler, constraints=cons,
-                                constraint_settings=self.settings)
+            simple = m.simplify(
+                r.path,
+                env,
+                self.simp_settings,
+                sampler,
+                constraints=cons,
+                constraint_settings=self.settings,
+            )
             simp_ms = simple.nanoseconds / 1e6
-        return dict(status="solved", plan_ms=r.nanoseconds / 1e6, simplify_ms=simp_ms,
-                    iterations=int(r.iterations), cost=float(simple.path.cost()), path=simple.path.numpy())
+        return dict(
+            status="solved",
+            plan_ms=r.nanoseconds / 1e6,
+            simplify_ms=simp_ms,
+            iterations=int(r.iterations),
+            cost=float(simple.path.cost()),
+            path=simple.path.numpy(),
+        )

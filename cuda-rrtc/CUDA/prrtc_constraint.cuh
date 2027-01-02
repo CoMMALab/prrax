@@ -28,8 +28,8 @@
 #pragma once
 
 #include "robot.cuh"
-#include "glass.cuh"         // GLASS: thread-tier BLAS / LAPACK / Lie-group ops
-#include "glass_solve.cuh"   // GRiM: tier_posv over GLASS
+#include "glass.cuh"        // GLASS: thread-tier BLAS / LAPACK / Lie-group ops
+#include "glass_solve.cuh"  // GRiM: tier_posv over GLASS
 
 // Threads per edge waypoint (pRRTC uses 4) for unconstrained edge checks: the lanes of a waypoint
 // split its collision check. Blocks run 32 * warps_per_problem threads; every thread is a
@@ -44,22 +44,22 @@
 #define PRRAX_CONS_SIZE (PRRAX_CONS_HDR + PRRAX_CONS_MAX * PRRAX_CONS_STRIDE)
 
 // Header slots.
-#define CONS_N 0           // number of constraints (0 = unconstrained)
-#define CONS_MODE 1        // 0 McVAMP two-stage, 1 cpRRTC smoothed
-#define CONS_TOL 2         // convergence: |d| < tol for every constraint
-#define CONS_ITERS 3       // projection iteration cap
-#define CONS_LAMBDA 4      // LM damping
-#define CONS_ALPHA 5       // step rate
-#define CONS_MAX_STEP 6    // a projection step longer than this diverged
-#define CONS_SIGMA 7       // McVAMP: perturbation scale of the steer particles
-#define CONS_GAP 8         // max waypoint gap = gap * dist / W
-#define CONS_CONNECT_EPS 9 // connect: reached the target within this distance
+#define CONS_N 0            // number of constraints (0 = unconstrained)
+#define CONS_MODE 1         // 0 McVAMP two-stage, 1 cpRRTC smoothed
+#define CONS_TOL 2          // convergence: |d| < tol for every constraint
+#define CONS_ITERS 3        // projection iteration cap
+#define CONS_LAMBDA 4       // LM damping
+#define CONS_ALPHA 5        // step rate
+#define CONS_MAX_STEP 6     // a projection step longer than this diverged
+#define CONS_SIGMA 7        // McVAMP: perturbation scale of the steer particles
+#define CONS_GAP 8          // max waypoint gap = gap * dist / W
+#define CONS_CONNECT_EPS 9  // connect: reached the target within this distance
 // Per-constraint slots (at PRRAX_CONS_HDR + c * PRRAX_CONS_STRIDE).
-#define CON_EE 0           // index into grim::robot::ee_joint
-#define CON_RTE_INV 1      // rTe^-1 [wxyz xyz]
-#define CON_WTR_INV 8      // wTr^-1 [wxyz xyz]
-#define CON_LO 15          // lower bounds [6]
-#define CON_HI 21          // upper bounds [6]
+#define CON_EE 0       // index into grim::robot::ee_joint
+#define CON_RTE_INV 1  // rTe^-1 [wxyz xyz]
+#define CON_WTR_INV 8  // wTr^-1 [wxyz xyz]
+#define CON_LO 15      // lower bounds [6]
+#define CON_HI 21      // upper bounds [6]
 
 #ifndef CONFIG_DIM_MAX
 #define CONFIG_DIM_MAX 16
@@ -77,13 +77,12 @@ constexpr int n_ee_max = R::n_ee > 0 ? R::n_ee : 1;
 // x of constraint `con` at end-effector pose T_ee; d the hinged error; returns |d|^2.
 __device__ __forceinline__ float tsr_error(const float* __restrict__ con, const float* T_ee,
                                            float* __restrict__ T_obj, float* __restrict__ x,
-                                           float* __restrict__ d)
-{
+                                           float* __restrict__ d) {
     float T_r[7];
     const float ident[7] = {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     se3_compose(T_ee, con + CON_RTE_INV, T_obj);
     se3_compose(con + CON_WTR_INV, T_obj, T_r);
-    pose_residual(T_r, ident, x);   // [t; log R]
+    pose_residual(T_r, ident, x);  // [t; log R]
     float e2 = 0.f;
     for (int i = 0; i < 6; ++i) {
         d[i] = x[i] - fminf(fmaxf(x[i], con[CON_LO + i]), con[CON_HI + i]);
@@ -92,14 +91,13 @@ __device__ __forceinline__ float tsr_error(const float* __restrict__ con, const 
     return e2;
 }
 
-
 // Hinged error d of constraint `con` at q (returns |d|^2) and, if jac, Jx = dx/dq [6 x n_q].
 __device__ __noinline__ float tsr_eval(const float* __restrict__ con, const float* __restrict__ cp,
-                          const float* __restrict__ q, float* __restrict__ d, float* __restrict__ Jx,
-                          bool jac)
-{
+                                       const float* __restrict__ q, float* __restrict__ d,
+                                       float* __restrict__ Jx, bool jac) {
     constexpr int dim = R::n_q;
-    float T[R::n_frames * 7], r[6 * n_ee_max], J[6 * n_ee_max * (R::n_solved > 0 ? R::n_solved : 1)];
+    float T[R::n_frames * 7], r[6 * n_ee_max],
+        J[6 * n_ee_max * (R::n_solved > 0 ? R::n_solved : 1)];
     float tgt[7 * n_ee_max];
     for (int e = 0; e < n_ee_max; ++e) {
         tgt[e * 7] = 1.f;
@@ -113,7 +111,9 @@ __device__ __noinline__ float tsr_eval(const float* __restrict__ con, const floa
     R::traced::ee_pose_jacobian(qt, T_ee_buf, Jt);
     R::scatter_jacobian(Jt, J);
     const float* T_ee = T_ee_buf;
-    (void)T; (void)r; (void)tgt;
+    (void)T;
+    (void)r;
+    (void)tgt;
 #else
     R::frame_poses(q, nullptr, T);
     R::residual_and_jacobian(q, nullptr, tgt, r, J);
@@ -135,11 +135,12 @@ __device__ __noinline__ float tsr_eval(const float* __restrict__ con, const floa
     for (int k = 0; k < 3; ++k) off[k] = T_obj[4 + k] - T_ee[4 + k];
     glass::thread::quat_to_rot<float, glass::QuatLayout::wxyz>(con + CON_WTR_INV, Rm);
     glass::thread::skew(off, S);
-    glass::thread::gemm<float, 3, 3, 3>(-1.f, Rm, S, M2);                      // -R [off]x
+    glass::thread::gemm<float, 3, 3, 3>(-1.f, Rm, S, M2);  // -R [off]x
     glass::thread::so3_left_jacobian_inv(x + 3, Jl);
-    glass::thread::gemm<float, 3, 3, 3>(1.f, Jl, Rm, M3);                      // Jl^-1 R
-    glass::thread::gemm<float, N, 3, 3, false, true>(1.f, Je, Rm, Jx);         // R Jv
-    glass::thread::gemm<float, N, 3, 3, false, true>(1.f, Je + 3 * N, M2, 1.f, Jx);   // - R [off]x Jw
+    glass::thread::gemm<float, 3, 3, 3>(1.f, Jl, Rm, M3);               // Jl^-1 R
+    glass::thread::gemm<float, N, 3, 3, false, true>(1.f, Je, Rm, Jx);  // R Jv
+    glass::thread::gemm<float, N, 3, 3, false, true>(1.f, Je + 3 * N, M2, 1.f,
+                                                     Jx);  // - R [off]x Jw
     glass::thread::gemm<float, N, 3, 3, false, true>(1.f, Je + 3 * N, M3, Jx + 3 * N);
     (void)cp;
     return e2;
@@ -147,12 +148,14 @@ __device__ __noinline__ float tsr_eval(const float* __restrict__ con, const floa
 
 // out = Jx^T (Jx Jx^T + lambda I)^-1 b for the 6-row, row-major Jx (= column-major Jx^T).
 __device__ __forceinline__ void damped_pinv_apply(const float* Jx, const float* b, float lambda,
-                                                  float* out)
-{
+                                                  float* out) {
     constexpr uint32_t N = R::n_q;
     float A[36], y[6];
-    glass::thread::gemm<float, 6, 6, N, /*TRANSPOSE_A=*/true>(1.f, Jx, Jx, A);   // Jx Jx^T
-    for (int i = 0; i < 6; ++i) { A[i * 6 + i] += lambda; y[i] = b[i]; }
+    glass::thread::gemm<float, 6, 6, N, /*TRANSPOSE_A=*/true>(1.f, Jx, Jx, A);  // Jx Jx^T
+    for (int i = 0; i < 6; ++i) {
+        A[i * 6 + i] += lambda;
+        y[i] = b[i];
+    }
     int fail = 0;
     grim::tier_posv<grim::Tier::Thread, float, 6>(A, y, &fail);
     glass::thread::gemv<float, 6, N, /*TRANSPOSE=*/true, /*ROW_MAJOR=*/true>(1.f, Jx, y, out);
@@ -161,8 +164,7 @@ __device__ __forceinline__ void damped_pinv_apply(const float* Jx, const float* 
 // One LM step of constraint `con` at q (in place). Returns |d|^2 before the step and
 // writes the step length to *step_len (0 when already satisfied).
 __device__ __noinline__ float tsr_step(const float* __restrict__ con, const float* __restrict__ cp,
-                          float* __restrict__ q, float* step_len)
-{
+                                       float* __restrict__ q, float* step_len) {
     constexpr int dim = R::n_q;
     float g[dim];
     *step_len = 0.f;
@@ -186,24 +188,23 @@ __device__ __noinline__ float tsr_step(const float* __restrict__ con, const floa
 // Project q onto the intersection of the constraints (in place, clamped to the joint limits).
 // Early exit: gives up as soon as *stop < me (another thread's result makes this one moot).
 __device__ __noinline__ bool tsr_project(const float* __restrict__ cp, float* __restrict__ q,
-                            const float* __restrict__ lo, const float* __restrict__ hi,
-                            const volatile int* stop = nullptr, int me = 0,
-                            const volatile int* abort = nullptr)
-{
+                                         const float* __restrict__ lo, const float* __restrict__ hi,
+                                         const volatile int* stop = nullptr, int me = 0,
+                                         const volatile int* abort = nullptr) {
     constexpr int dim = R::n_q;
     const int n = static_cast<int>(cp[CONS_N]);
     const int iters = static_cast<int>(cp[CONS_ITERS]);
     for (int it = 0; it <= iters; ++it) {
         if (stop && *stop < me) return false;
-        if (abort && *abort != 0) return false;   // the problem is already solved
+        if (abort && *abort != 0) return false;  // the problem is already solved
         bool moved = false;
         for (int c = 0; c < n; ++c) {
             float len;
             tsr_step(cp + PRRAX_CONS_HDR + c * PRRAX_CONS_STRIDE, cp, q, &len);
-            if (len > cp[CONS_MAX_STEP]) return false;   // diverging
+            if (len > cp[CONS_MAX_STEP]) return false;  // diverging
             moved |= len > 0.f;
         }
-        if (!moved) return true;   // every constraint satisfied at this q
+        if (!moved) return true;  // every constraint satisfied at this q
         if (it == iters) return false;
         for (int a = 0; a < dim; ++a) q[a] = fminf(fmaxf(q[a], lo[a]), hi[a]);
     }
@@ -211,8 +212,7 @@ __device__ __noinline__ bool tsr_project(const float* __restrict__ cp, float* __
 }
 
 // |d|^2 summed over the constraints at q (no step).
-__device__ float tsr_error_all(const float* __restrict__ cp, const float* __restrict__ q)
-{
+__device__ float tsr_error_all(const float* __restrict__ cp, const float* __restrict__ q) {
     float T[R::n_frames * 7];
     R::frame_poses(q, nullptr, T);
     float e2 = 0.f;
@@ -225,8 +225,8 @@ __device__ float tsr_error_all(const float* __restrict__ cp, const float* __rest
 }
 
 // Largest displacement (m) of a constraint's end-effector point between configurations a and b.
-__device__ __noinline__ float tip_motion(const float* __restrict__ cp, const float* a, const float* b)
-{
+__device__ __noinline__ float tip_motion(const float* __restrict__ cp, const float* a,
+                                         const float* b) {
     float Ta[R::n_frames * 7], Tb[R::n_frames * 7];
     R::frame_poses(a, nullptr, Ta);
     R::frame_poses(b, nullptr, Tb);
@@ -243,21 +243,26 @@ __device__ __noinline__ float tip_motion(const float* __restrict__ cp, const flo
     return sqrtf(m2);
 }
 
-__device__ __forceinline__ float sq_dist(const float* a, const float* b)
-{
+__device__ __forceinline__ float sq_dist(const float* a, const float* b) {
     constexpr uint32_t N = R::n_q;
     float d[N];
-    glass::thread::copy<float, N>(const_cast<float*>(a), d);   // GLASS takes non-const sources
+    glass::thread::copy<float, N>(const_cast<float*>(a), d);  // GLASS takes non-const sources
     glass::thread::axpy<float, N>(-1.f, const_cast<float*>(b), d);
     return glass::thread::dot<float, N>(d, d);
 }
 
 // Counter-based standard normal for thread `tid` of block `bid` at call `iter` (Box-Muller
 // over a hash; no RNG state to carry).
-__device__ __forceinline__ float hash_normal(unsigned bid, unsigned iter, unsigned tid)
-{
+__device__ __forceinline__ float hash_normal(unsigned bid, unsigned iter, unsigned tid) {
     unsigned h = bid * 0x9E3779B1u ^ (iter + 0x7F4A7C15u) * 0x85EBCA77u ^ tid * 0xC2B2AE3Du;
-    auto mix = [](unsigned v) { v ^= v >> 16; v *= 0x7feb352du; v ^= v >> 15; v *= 0x846ca68bu; v ^= v >> 16; return v; };
+    auto mix = [](unsigned v) {
+        v ^= v >> 16;
+        v *= 0x7feb352du;
+        v ^= v >> 15;
+        v *= 0x846ca68bu;
+        v ^= v >> 16;
+        return v;
+    };
     const unsigned a = mix(h), b = mix(h ^ 0x68E31DA4u);
     const float u1 = (a + 1.f) * 2.3283064e-10f, u2 = b * 2.3283064e-10f;
     return sqrtf(-2.f * logf(u1)) * cosf(6.2831853f * u2);
@@ -269,15 +274,15 @@ __device__ __forceinline__ float hash_normal(unsigned bid, unsigned iter, unsign
  * the new end) are in wp_sh [W * CONFIG_DIM_MAX] and true is returned (uniformly).
  */
 __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, const float* q_from,
-                                   const float* q_target, float step,
-                                   const float* __restrict__ lo, const float* __restrict__ hi,
-                                   float* wp_sh, int* flag_sh, unsigned bid, unsigned call,
-                                   const int* solved, int W)
-{
-    const volatile int* abort = solved;   // projections stop once the problem is solved
+                                                const float* q_target, float step,
+                                                const float* __restrict__ lo,
+                                                const float* __restrict__ hi, float* wp_sh,
+                                                int* flag_sh, unsigned bid, unsigned call,
+                                                const int* solved, int W) {
+    const volatile int* abort = solved;  // projections stop once the problem is solved
     if (threadIdx.x == 0) *flag_sh = *abort != 0;
     __syncthreads();
-    if (*flag_sh) return false;   // block-uniform
+    if (*flag_sh) return false;  // block-uniform
     constexpr int dim = R::n_q;
     // W waypoints, handled by the first W threads; every thread is a stage-1 particle.
     const int tid = threadIdx.x, NP = blockDim.x;
@@ -289,7 +294,7 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
     float q[CONFIG_DIM_MAX];
     float* mine = wp_sh + tid * CONFIG_DIM_MAX;
 
-    float v[CONFIG_DIM_MAX];   // steer direction (tangent-space steering measured slower)
+    float v[CONFIG_DIM_MAX];  // steer direction (tangent-space steering measured slower)
     for (int k = 0; k < dim; ++k) v[k] = (q_target[k] - q_from[k]) / dist_full;
 
     if (static_cast<int>(cp[CONS_MODE]) == 0) {
@@ -304,10 +309,11 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
         __syncthreads();
         const int winner = *flag_sh;
         if (winner == NP) return false;
-        if (tid == winner) for (int k = 0; k < dim; ++k) wp_sh[(W - 1) * CONFIG_DIM_MAX + k] = q[k];
+        if (tid == winner)
+            for (int k = 0; k < dim; ++k) wp_sh[(W - 1) * CONFIG_DIM_MAX + k] = q[k];
         __syncthreads();
         const float* q_proj = wp_sh + (W - 1) * CONFIG_DIM_MAX;
-        if (sq_dist(q_proj, q_from) > 4.f * dist * dist) return false;   // uniform
+        if (sq_dist(q_proj, q_from) > 4.f * dist * dist) return false;  // uniform
 
         // (McVAMP collision-checks q_proj before projecting the waypoints; on the GPU that
         // serializes one thread's check ahead of the parallel stage and measured slower.)
@@ -337,11 +343,15 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
 
     // cpRRTC: joint projection of the lerp to q_steer with smoothing, prefix-frozen by prog.
     __shared__ int prog_sh;
-    __shared__ int valid_sh[PRRAX_CONS_W_MAX];   // one per waypoint (W <= PRRAX_W_MAX, checked in prrtc_planner.cu)
+    __shared__ int valid_sh
+        [PRRAX_CONS_W_MAX];  // one per waypoint (W <= PRRAX_W_MAX, checked in prrtc_planner.cu)
     if (lead)
         for (int k = 0; k < dim; ++k)
             mine[k] = q_from[k] + (static_cast<float>(tid + 1) / W) * dist * v[k];
-    if (tid == 0) { prog_sh = -1; *flag_sh = 0; }
+    if (tid == 0) {
+        prog_sh = -1;
+        *flag_sh = 0;
+    }
     __syncthreads();
     const int iters = static_cast<int>(cp[CONS_ITERS]);
     const float tol2 = cp[CONS_TOL] * cp[CONS_TOL];
@@ -374,7 +384,8 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
             while (p + 1 < W && valid_sh[p + 1]) ++p;
             prog_sh = p;
         }
-        if (lead && tid > prog && !valid_sh[tid]) for (int k = 0; k < dim; ++k) mine[k] = q[k];
+        if (lead && tid > prog && !valid_sh[tid])
+            for (int k = 0; k < dim; ++k) mine[k] = q[k];
         __syncthreads();
         if (*flag_sh != 0) return false;
         if (prog_sh == W - 1) return true;

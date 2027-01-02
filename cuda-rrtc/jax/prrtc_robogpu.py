@@ -51,8 +51,7 @@ def _edge_waypoints(q_a: np.ndarray, q_b: np.ndarray, granularity: int) -> np.nd
     """
     ts = np.linspace(0.0, 1.0, granularity, dtype=np.float32)  # [G]
     return (
-        q_a[:, None, :] * (1.0 - ts)[None, :, None]
-        + q_b[:, None, :] * ts[None, :, None]
+        q_a[:, None, :] * (1.0 - ts)[None, :, None] + q_b[:, None, :] * ts[None, :, None]
     ).astype(np.float32)
 
 
@@ -166,19 +165,23 @@ def prrtc_plan_robogpu(
 
     if min_vals is None:
         lo = getattr(getattr(robot, "joints", None), "lower_limits", None)
-        min_vals = np.asarray(lo, dtype=np.float32) if lo is not None else np.full(dim, -np.pi, np.float32)
+        min_vals = (
+            np.asarray(lo, dtype=np.float32) if lo is not None else np.full(dim, -np.pi, np.float32)
+        )
     else:
         min_vals = np.asarray(min_vals, dtype=np.float32)
     if max_vals is None:
         hi = getattr(getattr(robot, "joints", None), "upper_limits", None)
-        max_vals = np.asarray(hi, dtype=np.float32) if hi is not None else np.full(dim, np.pi, np.float32)
+        max_vals = (
+            np.asarray(hi, dtype=np.float32) if hi is not None else np.full(dim, np.pi, np.float32)
+        )
     else:
         max_vals = np.asarray(max_vals, dtype=np.float32)
 
     rng = np.random.default_rng(seed)
 
     tree_a = _Tree(start, max_nodes, dim)  # start tree
-    tree_b = _Tree(goal, max_nodes, dim)   # goal tree
+    tree_b = _Tree(goal, max_nodes, dim)  # goal tree
 
     def edges_free(q_a: np.ndarray, q_b: np.ndarray) -> np.ndarray:
         """Batched collision check: ``[S] bool`` — True if the edge is free."""
@@ -219,10 +222,10 @@ def prrtc_plan_robogpu(
             continue
 
         # ── 2. Greedy-connect the other tree toward each new active node ─────
-        targets = np.stack(new_configs, axis=0)           # [N, dim]
+        targets = np.stack(new_configs, axis=0)  # [N, dim]
         active_node_ids = np.asarray(new_nodes, dtype=np.int32)
         # Per target, the current frontier node in the *other* tree.
-        other_idx = other.nearest(targets)                # [N]
+        other_idx = other.nearest(targets)  # [N]
         live = np.ones(targets.shape[0], dtype=bool)
 
         for _ in range(connect_max_steps):
@@ -273,9 +276,9 @@ def prrtc_plan_robogpu(
 
     if solved and connection is not None:
         a_node, b_node = connection
-        path_a = tree_a.path_to(a_node)                 # start → connection
-        path_b = tree_b.path_to(b_node)                 # goal  → connection
-        path_b.reverse()                                # connection → goal
+        path_a = tree_a.path_to(a_node)  # start → connection
+        path_b = tree_b.path_to(b_node)  # goal  → connection
+        path_b.reverse()  # connection → goal
         full = np.stack(path_a + path_b, axis=0)
         path = jnp.asarray(full)
         cost = float(np.sum(np.linalg.norm(np.diff(full, axis=0), axis=1)))
