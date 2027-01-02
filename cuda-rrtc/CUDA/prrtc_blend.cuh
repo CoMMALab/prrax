@@ -17,6 +17,8 @@
 #define PRRAX_BLEND_ROUNDS 10
 #define PRRAX_BLEND_MAX_TURN 0.035f  // rad (2 deg)
 
+// Arguments of prrax_blend_kernel for a batch of n problems (passed by value; pointers are
+// device memory). verts/radius/fail are per-problem scratch the caller allocates.
 struct BlendJob {
     const float* paths;  // [n, max_path, dim] polylines
     const int* lens;     // [n]
@@ -39,12 +41,19 @@ __device__ __forceinline__ int blend_samples(float r, float turn) {
                       static_cast<int>(ceilf(turn / PRRAX_BLEND_MAX_TURN))));
 }
 
+// Point at t in [0, 1] on the quadratic Bezier A -> v -> C (v is the control point, not on
+// the curve). One thread.
 __device__ __forceinline__ void blend_point(const float* A, const float* v, const float* C, float t,
                                             int dim, float* q) {
     const float a = (1.f - t) * (1.f - t), b = 2.f * (1.f - t) * t, c = t * t;
     for (int d = 0; d < dim; ++d) q[d] = a * A[d] + b * v[d] + c * C[d];
 }
 
+// One block per path (gridDim.x = n). Thread 0 merges vertices, sets up the collision
+// context and writes the output; corners are validated in parallel, one corner per group of
+// PRRAX_WP_LANES threads (the group splits each collision check). blockDim.x should be a
+// multiple of PRRAX_WP_LANES. Corner state F[k]: 0 done / no blend, 1 to validate,
+// 2 failed this round (radius halved, then back to 1).
 __global__ void prrax_blend_kernel(BlendJob J) {
     const int p = blockIdx.x, tid = threadIdx.x, dim = J.dim;
     float* P = J.verts + (size_t)p * J.max_path * dim;
@@ -79,7 +88,6 @@ __global__ void prrax_blend_kernel(BlendJob J) {
     const float* cons = J.cons + (size_t)p * PRRAX_CONS_SIZE;
     const bool tsr = cons[CONS_N] > 0.f;
     const float tol2 = cons[CONS_TOL] * cons[CONS_TOL];
-    // the corner's A and C (unit directions of its two segments, radius r)
     // the corner's A and C at radius r; returns its turning angle
     auto corner = [&](int k, float r, float* A, float* C) -> float {
         float li = 0.f, lo = 0.f, dot = 0.f;
@@ -164,6 +172,8 @@ __global__ void prrax_blend_kernel(BlendJob J) {
                     if (prrtc_config_in_collision(q, ctx, lane)) bad = true;
                 }
             }
+            // Combine the group's verdicts: the TSR check ran on lane 0 only, collision pairs
+            // were split across lanes, so any lane's failure fails the corner.
             const int wl = tid & (WARP_SIZE - 1);  // this corner's lane group within the warp
             const unsigned mask = ((1u << PRRAX_WP_LANES) - 1u)
                                   << (wl / PRRAX_WP_LANES * PRRAX_WP_LANES);

@@ -104,6 +104,7 @@ def world_obstacles_to_exact(obstacles) -> dict[str, np.ndarray]:
             spheres.append(_sphere_geom_to_array(Sphere.from_trimesh(obs.to_trimesh())))
 
     def _concat_or_empty(arrs, cols):
+        # Stack one obstacle kind's rows, or an empty [0, cols] array when there are none.
         if arrs:
             return np.concatenate(arrs, axis=0).astype(np.float32)
         return np.zeros((0, cols), dtype=np.float32)
@@ -403,6 +404,7 @@ def build_prrtc_collision_context(
             bs_b.append([float(coarse_sphere_link_idx[gj]), *map(float, cb), rad_b])
 
         def arr(x, width, dtype):
+            # Flat list -> [rows, width] array (empty [0, width] when there are no rows).
             return np.asarray(x, dtype).reshape(-1, width) if x else np.zeros((0, width), dtype)
 
         return {

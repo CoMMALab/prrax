@@ -1,6 +1,7 @@
 /**
  * Helper header for pRRTC CUDA kernels.
  * Defines constants and utilities used across multiple kernel files.
+ * Included by prrtc_planner.cu. All functions are device-only and inlined.
  */
 
 #pragma once
@@ -27,6 +28,9 @@
 
 /**
  * Compute squared L2 distance between two configurations.
+ * tree_configs is joint-major (structure of arrays): joint d of node i is at
+ * tree_configs[d * max_nodes + i], so consecutive threads reading consecutive nodes coalesce.
+ * One thread.
  */
 __device__ __forceinline__ float dist_sq_to_config(const float* __restrict__ tree_configs,
                                                    int node_idx, int dim, int max_nodes,
@@ -41,6 +45,7 @@ __device__ __forceinline__ float dist_sq_to_config(const float* __restrict__ tre
 
 /**
  * Warp-level reduction for finding minimum.
+ * All 32 lanes must call it (full mask). Only lane 0 is guaranteed to hold the result.
  */
 __device__ __forceinline__ float warp_reduce_min_float(float val) {
     for (int offset = 16; offset > 0; offset /= 2) {
@@ -52,6 +57,8 @@ __device__ __forceinline__ float warp_reduce_min_float(float val) {
 
 /**
  * Warp-level reduction for finding minimum with index.
+ * All 32 lanes must call it; the result (min value and its index) is valid in lane 0 only.
+ * Ties keep the current lane's index, i.e. not necessarily the lowest index.
  */
 __device__ __forceinline__ void warp_reduce_min_with_index(float& val, int& index) {
     for (int offset = 16; offset > 0; offset /= 2) {
@@ -66,6 +73,10 @@ __device__ __forceinline__ void warp_reduce_min_with_index(float& val, int& inde
 
 /**
  * Block-level reduction for minimum.
+ * Every thread of the block must call it (contains __syncthreads()). Needs dynamic shared
+ * memory of at least blockDim.x floats, and blockDim.x a power of two. Every thread gets the
+ * result. Reuses the dynamic shared buffer, so callers must not keep data there across it,
+ * and must sync before calling it again (sdata[0] is read after the last barrier).
  */
 __device__ __forceinline__ void block_reduce_min_float(float& val) {
     extern __shared__ float sdata[];
@@ -91,13 +102,15 @@ __device__ __forceinline__ float clamp_val(float x, float min_val, float max_val
 
 /**
  * Warp-level voting for boolean predicates.
+ * True on every lane if pred is true on any lane; all 32 lanes must call it.
  */
 __device__ __forceinline__ bool warp_any(bool pred) {
     return __any_sync(0xffffffff, pred);
 }
 
 /**
- * Thread-safe atomic add for float (via integer casting).
+ * Thread-safe atomic add for float: a wrapper over the native float atomicAdd.
+ * Returns the old value.
  */
 __device__ __forceinline__ float atomicAddFloat(float* addr, float val) {
     return atomicAdd((float*)addr, val);

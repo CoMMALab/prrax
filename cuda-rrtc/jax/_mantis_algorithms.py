@@ -20,6 +20,7 @@ N_CON = 26  # rTe^-1 [wxyz xyz], wTr^-1 [wxyz xyz], lo [6], hi [6]
 
 
 def _mm(A, B):
+    """3x3 matrix product on traced scalars (the sum starts from the first term, not 0)."""
     return [
         [sum((A[i][k] * B[k][j] for k in range(1, 3)), A[i][0] * B[0][j]) for j in range(3)]
         for i in range(3)
@@ -27,10 +28,12 @@ def _mm(A, B):
 
 
 def _mv(A, v):
+    """3x3 matrix times 3-vector on traced scalars."""
     return [A[i][0] * v[0] + A[i][1] * v[1] + A[i][2] * v[2] for i in range(3)]
 
 
 def _cross(a, b):
+    """Cross product of two 3-vectors on traced scalars."""
     return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
 
@@ -77,6 +80,9 @@ def tsr_terms(robot, q, con, frame):
 
 
 def sphere_frames():
+    """Mantis algorithm ``prrax_sphere_frames``: the pose ``[t, R col-major]`` of each frame in
+    ``frames`` (the sphere-carrying links), i.e. the collision check's FK."""
+
     @mantis.algorithm(inputs=("q",), outputs=("poses",), name="prrax_sphere_frames", register=False)
     def prrax_sphere_frames(robot, q, frames=()):
         X0 = lib.poses(robot, q)
@@ -111,6 +117,9 @@ def box_local_frame():
 
 
 def tsr_step(i: int):
+    """Mantis algorithm ``prrax_tsr_step_<i>``: one damped least-squares step of a TSR
+    constraint on end-effector frame ``i`` (see the module docstring)."""
+
     @mantis.algorithm(
         inputs=("q", ("con", lambda o: N_CON), ("lam", lambda o: 1)),
         outputs=("e2", "g"),
@@ -138,6 +147,7 @@ def tsr_step(i: int):
 
 
 def _dist(a, b, ra, rb):
+    """Signed distance between spheres (a, ra) and (b, rb); negative when they overlap."""
     v = [a[i] - b[i] for i in range(3)]
     return (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() - (ra + rb)
 

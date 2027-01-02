@@ -162,6 +162,8 @@ def plan_direct(
 
 
 def _table(space: str, ctype: str, name: str, values) -> str:
+    """One C array definition ``<space> <ctype> name[N] = {...};`` of the flattened ``values``
+    (floats written exactly as ``%.9e`` literals; an empty table becomes ``[1] = {0}``)."""
     values = np.asarray(values).reshape(-1)
     fmt = (lambda v: f"{float(v):.9e}f") if ctype == "float" else (lambda v: str(int(v)))
     return (
@@ -374,6 +376,7 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
     slot = {j: s for s, j in enumerate(frames)}
 
     def table(lk, lc, r):  # rows: frame slot, centre (3), radius
+        # Link indices are remapped to FK frame slots; links without a slot map to nf.
         return np.concatenate(
             [
                 np.array([slot.get(int(j), nf) for j in lk], np.float32).reshape(-1, 1),
@@ -384,6 +387,7 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
         )
 
     def pair_bs_table(arr):
+        # Rows [link, centre (3), radius]: remap column 0 from link index to frame slot.
         arr = np.asarray(arr, np.float32).reshape(-1, 5)
         if arr.shape[0] == 0:
             return np.zeros((0, 5), np.float32)
@@ -437,6 +441,8 @@ def _traced_spheres(ctx, t, space: str, ee_joints: tuple[int, ...] = (), edge=No
 
 
 def _sources_hash() -> str:
+    """Short SHA-1 of every CUDA source (name and bytes), compiled into the build so that
+    cached .so files are invalidated when the sources change."""
     h = hashlib.sha1()
     for p in sorted(CUDA_DIR.glob("*.cu*")):
         h.update(p.name.encode())

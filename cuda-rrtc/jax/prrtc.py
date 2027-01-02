@@ -83,6 +83,10 @@ _WORLD = (("world_spheres", 4), ("world_capsules", 7), ("world_boxes", 15), ("wo
 
 
 def _resolve_collision_mode(collision_checker: str) -> int:
+    """Map a ``collision_checker`` name to the planner's integer ``collision_mode``.
+
+    Raises ValueError for unknown names, with a pointer to ``prrtc_plan_robogpu`` for
+    ``"robogpu"`` (which cannot run inside the in-kernel planner)."""
     try:
         return _COLLISION_MODES[collision_checker]
     except KeyError:
@@ -213,6 +217,13 @@ def _se3_inv(T) -> np.ndarray:
 def _pack_constraints(
     cons: list[TSRConstraint], ee_joints: tuple[int, ...], proj: ProjectionSettings
 ) -> np.ndarray:
+    """Pack one problem's TSR constraints into the flat float32 block the planner reads.
+
+    Layout: a ``_CONS_HDR`` header (constraint count, then the projection settings), then
+    ``_CONS_STRIDE`` floats per constraint: the index of its end-effector frame within
+    ``ee_joints``, the inverted offset and reference poses (7 floats each, from ``_se3_inv``),
+    and the 6-D lower / upper bounds. Unused slots stay zero.
+    """
     if len(cons) > _CONS_MAX:
         raise ValueError(f"at most {_CONS_MAX} constraints per problem, got {len(cons)}")
     out = np.zeros(_CONS_SIZE, np.float32)
@@ -288,6 +299,8 @@ def config_in_collision(
 
 @lru_cache(maxsize=64)
 def _tsr_call(name: str, shape: tuple[int, int]):
+    """Jitted FFI call of the TSR projection target ``name`` for a ``[n, dim]`` batch of
+    configurations; returns ``(err2 [n], q_proj [n, dim], ok [n])``. Cached per shape."""
     return jax.jit(
         jax.ffi.ffi_call(
             name,
@@ -304,6 +317,10 @@ def _tsr_call(name: str, shape: tuple[int, int]):
 def _compact_call(
     name: str, batch: int, dim: int, max_nodes: int, jit: bool, max_path: int, **attrs
 ):
+    """FFI call of the compact planner target ``name``: takes the single packed input buffer
+    and returns one ``[batch, 16 + max_path * dim]`` float32 block (a small per-problem result
+    header followed by the traced path). Float attrs are passed as float32, the rest as int32.
+    Jitted when ``jit``; cached per (shape, settings) combination."""
     out_shape = jax.ShapeDtypeStruct((batch, 16 + max_path * dim), jnp.float32)
     attrs = {k: (np.float32(v) if isinstance(v, float) else np.int32(v)) for k, v in attrs.items()}
 
@@ -351,6 +368,9 @@ def _for_bounds(ctx, lo, hi):
 def _planner_call(
     name: str, batch: int, dim: int, max_nodes: int, jit: bool, wps: int, max_path: int, **attrs
 ):
+    """FFI call of the full planner target ``name``, returning every output buffer (both
+    trees, sizes, flags, timing, constrained-edge waypoints, traced path); see ``shapes`` for
+    the order. Jitted when ``jit``; cached per (shape, settings) combination."""
     shapes = (
         jax.ShapeDtypeStruct((batch, dim, max_nodes), jnp.float32),  # tree_a_configs
         jax.ShapeDtypeStruct((batch, dim, max_nodes), jnp.float32),  # tree_b_configs
@@ -433,6 +453,7 @@ def _heightmap_block(contexts) -> Optional[np.ndarray]:
 
 
 def _check_warps(warps_per_problem):
+    """Validate ``warps_per_problem`` (the planner supports 1, 2 or 4 warps per problem)."""
     if warps_per_problem not in (1, 2, 4):
         raise ValueError(f"warps_per_problem must be 1, 2 or 4, got {warps_per_problem}")
 
@@ -470,6 +491,14 @@ def _solve(
     backend="jax",
     sampler="halton_cp",
 ) -> list[PRRTCResult]:
+    """Shared implementation of ``prrtc_plan`` and ``prrtc_plan_batch``.
+
+    Validates the settings, picks (building on first use) the per-robot planner targets,
+    packs every input into one float32 buffer and launches the planner through either the
+    XLA FFI (``backend="jax"``) or the ctypes direct entry point (``backend="c"``). With
+    ``ao_passes > 0`` it replans that many times, each pass bounded by the best cost so far,
+    keeping each problem's cheapest path. Returns one ``PRRTCResult`` per problem.
+    """
     collision_mode = _resolve_collision_mode(collision_checker)
     if any(c is None for c in contexts):
         raise ValueError(
@@ -972,6 +1001,9 @@ def _path_nodes(tree_a_parents, tree_b_parents, connection_info):
 
 @lru_cache(maxsize=None)
 def _take_wps_jit(n: int, w1: int, dim: int):
+    """Compiled gather of problem i's interior edge waypoints for ``n`` tree nodes, reshaped
+    to ``[n, w1, dim]``. Cached per padded ``n`` (see ``_take_wps``)."""
+
     def take(wps, i, nodes):
         row = jax.lax.dynamic_index_in_dim(wps, i, keepdims=False)
         return row.reshape(-1, w1, dim)[nodes]

@@ -75,6 +75,8 @@ namespace R = grim::robot;
 constexpr int n_ee_max = R::n_ee > 0 ? R::n_ee : 1;
 
 // x of constraint `con` at end-effector pose T_ee; d the hinged error; returns |d|^2.
+// d is zero on components inside [lo, hi] and the distance to the nearer bound outside.
+// T_obj (out) is the constrained object frame T_ee * rTe^-1; tsr_eval reuses it. One thread.
 __device__ __forceinline__ float tsr_error(const float* __restrict__ con, const float* T_ee,
                                            float* __restrict__ T_obj, float* __restrict__ x,
                                            float* __restrict__ d) {
@@ -92,6 +94,8 @@ __device__ __forceinline__ float tsr_error(const float* __restrict__ con, const 
 }
 
 // Hinged error d of constraint `con` at q (returns |d|^2) and, if jac, Jx = dx/dq [6 x n_q].
+// Jx is row-major (row i = dx_i/dq). Runs FK in registers/local memory; one thread.
+// Not inlined to keep register pressure of callers down.
 __device__ __noinline__ float tsr_eval(const float* __restrict__ con, const float* __restrict__ cp,
                                        const float* __restrict__ q, float* __restrict__ d,
                                        float* __restrict__ Jx, bool jac) {
@@ -147,6 +151,8 @@ __device__ __noinline__ float tsr_eval(const float* __restrict__ con, const floa
 }
 
 // out = Jx^T (Jx Jx^T + lambda I)^-1 b for the 6-row, row-major Jx (= column-major Jx^T).
+// Solves the 6x6 SPD system by Cholesky (tier_posv); the fail flag is ignored since
+// lambda > 0 keeps A positive definite. One thread.
 __device__ __forceinline__ void damped_pinv_apply(const float* Jx, const float* b, float lambda,
                                                   float* out) {
     constexpr uint32_t N = R::n_q;
@@ -163,6 +169,7 @@ __device__ __forceinline__ void damped_pinv_apply(const float* Jx, const float* 
 
 // One LM step of constraint `con` at q (in place). Returns |d|^2 before the step and
 // writes the step length to *step_len (0 when already satisfied).
+// Step: q -= alpha * Jx^+ d (damped pseudo-inverse). One thread, no sync.
 __device__ __noinline__ float tsr_step(const float* __restrict__ con, const float* __restrict__ cp,
                                        float* __restrict__ q, float* step_len) {
     constexpr int dim = R::n_q;
@@ -187,6 +194,9 @@ __device__ __noinline__ float tsr_step(const float* __restrict__ con, const floa
 
 // Project q onto the intersection of the constraints (in place, clamped to the joint limits).
 // Early exit: gives up as soon as *stop < me (another thread's result makes this one moot).
+// Cyclic projection: each sweep takes one tsr_step per constraint; converged when a full
+// sweep moves nothing. Fails on divergence (step > CONS_MAX_STEP) or after CONS_ITERS
+// sweeps, or when *abort != 0. One thread; stop/abort are polled (volatile), never waited on.
 __device__ __noinline__ bool tsr_project(const float* __restrict__ cp, float* __restrict__ q,
                                          const float* __restrict__ lo, const float* __restrict__ hi,
                                          const volatile int* stop = nullptr, int me = 0,
@@ -211,7 +221,7 @@ __device__ __noinline__ bool tsr_project(const float* __restrict__ cp, float* __
     return false;
 }
 
-// |d|^2 summed over the constraints at q (no step).
+// |d|^2 summed over the constraints at q (no step). One thread.
 __device__ float tsr_error_all(const float* __restrict__ cp, const float* __restrict__ q) {
     float T[R::n_frames * 7];
     R::frame_poses(q, nullptr, T);
@@ -225,6 +235,7 @@ __device__ float tsr_error_all(const float* __restrict__ cp, const float* __rest
 }
 
 // Largest displacement (m) of a constraint's end-effector point between configurations a and b.
+// Max over constraints of the translation change of T_ee * rTe^-1. One thread.
 __device__ __noinline__ float tip_motion(const float* __restrict__ cp, const float* a,
                                          const float* b) {
     float Ta[R::n_frames * 7], Tb[R::n_frames * 7];
@@ -243,6 +254,7 @@ __device__ __noinline__ float tip_motion(const float* __restrict__ cp, const flo
     return sqrtf(m2);
 }
 
+// Squared Euclidean distance |a - b|^2 in joint space (n_q entries). One thread.
 __device__ __forceinline__ float sq_dist(const float* a, const float* b) {
     constexpr uint32_t N = R::n_q;
     float d[N];
@@ -272,6 +284,12 @@ __device__ __forceinline__ float hash_normal(unsigned bid, unsigned iter, unsign
  * Constrained extend from q_from toward q_target (shared memory, n_q floats each). Every
  * thread of the block must call it. On success the W (<= blockDim.x) waypoints (the last is
  * the new end) are in wp_sh [W * CONFIG_DIM_MAX] and true is returned (uniformly).
+ *
+ * Block-cooperative: contains __syncthreads(), so no thread may return early on its own;
+ * every return below is taken by the whole block (it depends only on shared state or on
+ * block-uniform inputs). flag_sh is one shared int used as scratch (winner index in mode 0,
+ * failure flag in mode 1). bid/call seed the stage-1 perturbations. The step is capped at
+ * `step`, so the new end lies at most ~step from q_from along the steer direction.
  */
 __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, const float* q_from,
                                                 const float* q_target, float step,
@@ -299,7 +317,7 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
 
     if (static_cast<int>(cp[CONS_MODE]) == 0) {
         // Stage 1: perturbed steer particles; the lowest converged thread wins.
-        if (tid == 0) *flag_sh = NP;
+        if (tid == 0) *flag_sh = NP;  // NP = "no thread converged yet"
         __syncthreads();
         const float eps = tid == 0 ? 0.f : cp[CONS_SIGMA] * hash_normal(bid, call, tid);
         for (int k = 0; k < dim; ++k) q[k] = q_from[k] + (dist + eps) * v[k];
@@ -313,18 +331,19 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
             for (int k = 0; k < dim; ++k) wp_sh[(W - 1) * CONFIG_DIM_MAX + k] = q[k];
         __syncthreads();
         const float* q_proj = wp_sh + (W - 1) * CONFIG_DIM_MAX;
+        // Reject a projection that landed more than 2 * dist away (jumped along the manifold).
         if (sq_dist(q_proj, q_from) > 4.f * dist * dist) return false;  // uniform
 
         // (McVAMP collision-checks q_proj before projecting the waypoints; on the GPU that
         // serializes one thread's check ahead of the parallel stage and measured slower.)
-        if (tid == 0) *flag_sh = W;
+        if (tid == 0) *flag_sh = W;  // any value >= 0 means "no failure yet"
         __syncthreads();
 
         // Stage 2: project the waypoints between q_from and q_proj independently; every
         // thread stops at the first failure (flag -1).
         float qp[CONFIG_DIM_MAX];
         for (int k = 0; k < dim; ++k) qp[k] = q_proj[k];
-        __syncthreads();
+        __syncthreads();  // every thread has read q_proj before wp_sh is overwritten
         if (lead) {
             const float t = static_cast<float>(tid + 1) / W;
             for (int k = 0; k < dim; ++k) q[k] = q_from[k] + t * (qp[k] - q_from[k]);
@@ -333,6 +352,7 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
             if (!wp_ok) atomicMin(flag_sh, -1);
         }
         __syncthreads();
+        // Gap check against the previous waypoint (q_from for the first).
         if (lead) {
             const float* prev = tid == 0 ? q_from : wp_sh + (tid - 1) * CONFIG_DIM_MAX;
             if (*flag_sh >= 0 && sq_dist(mine, prev) > max_gap * max_gap) atomicMin(flag_sh, -1);
@@ -349,7 +369,7 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
         for (int k = 0; k < dim; ++k)
             mine[k] = q_from[k] + (static_cast<float>(tid + 1) / W) * dist * v[k];
     if (tid == 0) {
-        prog_sh = -1;
+        prog_sh = -1;  // index of the last waypoint of the valid prefix (-1: none)
         *flag_sh = 0;
     }
     __syncthreads();
@@ -379,11 +399,13 @@ __device__ __noinline__ bool constrained_extend(const float* __restrict__ cp, co
         }
         if (diverged) atomicOr(flag_sh, 1);
         __syncthreads();
+        // Extend the valid prefix; waypoints up to prog_sh are frozen from now on.
         if (tid == 0) {
             int p = prog;
             while (p + 1 < W && valid_sh[p + 1]) ++p;
             prog_sh = p;
         }
+        // Write back only still-invalid waypoints, after all threads read their neighbors.
         if (lead && tid > prog && !valid_sh[tid])
             for (int k = 0; k < dim; ++k) mine[k] = q[k];
         __syncthreads();

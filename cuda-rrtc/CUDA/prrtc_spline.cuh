@@ -42,6 +42,8 @@
 #endif
 #define PRRAX_SPLINE_ROUNDS 6
 
+// Arguments of prrax_spline_kernel for a batch of n problems (passed by value; pointers are
+// device memory). Inputs come from the planner's output paths and the per-problem worlds.
 struct SplineJob {
     const float* paths;    // [n, max_path, dim] polylines
     const int* lens;       // [n] vertex counts
@@ -65,6 +67,9 @@ struct SplineJob {
     int* n_knots = nullptr;  // [n]
 };
 
+// Cubic Hermite interpolation on one piece: q(u) for u in [0, 1] between knots p0, p1 with
+// slopes m0, m1 given per unit s; h is the piece's parameter length, so the slopes are scaled
+// by h. One thread.
 __device__ __forceinline__ void hermite(const float* p0, const float* m0, const float* p1,
                                         const float* m1, float h, float u, int dim, float* q) {
     const float u2 = u * u, u3 = u2 * u;
@@ -74,6 +79,12 @@ __device__ __forceinline__ void hermite(const float* p0, const float* m0, const 
         q[d] = h00 * p0[d] + h10 * h * m0[d] + h01 * p1[d] + h11 * h * m1[d];
 }
 
+// One block per problem (gridDim.x = n). Block-cooperative: thread 0 does the serial
+// bookkeeping (knot merging, parameterization, sample offsets, refinement) in shared memory;
+// the first `dim` threads compute slopes; groups of PRRAX_WP_LANES threads check sampled
+// configurations for collision; all threads share the TSR checks. blockDim.x should be a
+// multiple of PRRAX_WP_LANES. Every early exit is block-uniform (read from shared state
+// after a __syncthreads()).
 __global__ void prrax_spline_kernel(SplineJob J) {
     const int p = blockIdx.x, tid = threadIdx.x, dim = J.dim;
     constexpr int Q = grim::robot::n_q;                // knot row stride
@@ -163,6 +174,8 @@ __global__ void prrax_spline_kernel(SplineJob J) {
 
     float* out = J.dense + (size_t)p * J.max_dense * dim;
     const int lane = tid % PRRAX_WP_LANES, groups = blockDim.x / PRRAX_WP_LANES;
+    // Fit -> sample -> validate -> refine, until valid, failed, or out of rounds. status_sh: 1
+    // still working, 2 valid (mapped to 1 on exit), < 0 failure codes as in SplineJob.
     for (int round = 0;; ++round) {
         const int mk = mk_sh;
         if (tid == 0) {  // chord-length parameter
@@ -185,6 +198,7 @@ __global__ void prrax_spline_kernel(SplineJob J) {
             };
             const float d0 = raw(0), d1 = last >= 1 ? raw(1) : d0, dl = raw(last),
                         dl1 = last >= 1 ? raw(last - 1) : dl;
+            // Akima's end extension: two extra secants on each side by linear extrapolation.
             auto sec = [&](int k) -> float {
                 if (k >= 0 && k <= last) return raw(k);
                 if (k == -1) return 2.f * d0 - d1;
@@ -192,6 +206,8 @@ __global__ void prrax_spline_kernel(SplineJob J) {
                 if (k == last + 1) return 2.f * dl - dl1;
                 return 2.f * (2.f * dl - dl1) - dl;  // last + 2
             };
+            // Slope = secant-difference-weighted mean of the two adjacent secants; the plain
+            // average when both weights vanish (locally straight data).
             for (int k = 0; k < mk; ++k) {
                 const float w1 = fabsf(sec(k + 1) - sec(k)), w2 = fabsf(sec(k - 1) - sec(k - 2));
                 M[k * Q + d] = (w1 + w2 > 1e-9f) ? (w1 * sec(k - 1) + w2 * sec(k)) / (w1 + w2)
@@ -211,6 +227,8 @@ __global__ void prrax_spline_kernel(SplineJob J) {
                 out_piece[k] = 0;
                 const float h = S[k + 1] - S[k];
                 float e0 = 0.f, e1 = 0.f, e2 = 0.f;
+                // Bezier control points of the Hermite piece: a = X_k + h M_k / 3,
+                // b = X_k+1 - h M_k+1 / 3.
                 for (int d = 0; d < dim; ++d) {
                     const float a = X[k * Q + d] + h / 3.f * M[k * Q + d],
                                 b = X[(k + 1) * Q + d] - h / 3.f * M[(k + 1) * Q + d];
@@ -331,6 +349,9 @@ __global__ void prrax_spline_kernel(SplineJob J) {
                     if (k < sk_sh) add_before += out_piece[k];
                 }
                 if (mk + add > PRRAX_SPLINE_MAX_KNOTS) status_sh = -1;
+                // Insert in place, back to front so no knot is overwritten before it is read:
+                // `top` is the next free slot from the end of the grown array. Slopes M are
+                // recomputed next round, so only X moves.
                 for (int k = mk - 2, top = mk - 1 + add; status_sh == 1 && k >= 0; --k) {
                     for (int d = 0; d < dim; ++d)
                         X[top * Q + d] = X[(k + 1) * Q + d];  // knot k+1 moves up

@@ -66,6 +66,7 @@ class _Tree:
         self.parents[0] = 0  # root is its own parent (matches _trace_path convention)
 
     def add(self, config: np.ndarray, parent: int) -> int:
+        """Append a node; returns its index, or -1 when the tree is full."""
         idx = self.size
         if idx >= self.configs.shape[0]:
             return -1
@@ -76,6 +77,7 @@ class _Tree:
 
     @property
     def view(self) -> np.ndarray:
+        """The configs of the nodes added so far, ``[size, dim]``."""
         return self.configs[: self.size]
 
     def nearest(self, queries: np.ndarray) -> np.ndarray:

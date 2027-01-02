@@ -31,6 +31,11 @@
 
 namespace ffi = xla::ffi;
 
+// ============================================================================================
+// Build-time configuration. Every #ifndef below can be overridden with -D at compile time.
+// Shared-memory arrays and per-thread scratch are sized from these maxima, so raising them
+// costs shared memory / registers for every launch.
+// ============================================================================================
 // Constants
 #ifndef CONFIG_DIM_MAX
 #define CONFIG_DIM_MAX 16
@@ -93,6 +98,10 @@ __device__ __forceinline__ void prrax_block_argmin(float& v, int& i) {
     __syncthreads();  // wv/wi are reused by the next call
 }
 
+// Dynamic-domain radius updates of tree node idx (lock-free: atomicCAS loop on the float's bits,
+// since there is no atomic float multiply). FLT_MAX means "unbounded" (no failure seen yet).
+// Shrink, after a failed extension: an unbounded radius becomes dd_radius, otherwise it shrinks by
+// (1 - dd_alpha), never below dd_min_radius. Safe to call from any number of threads at once.
 __device__ __forceinline__ void prrtc_radius_shrink_atomic(float* radii, int idx, float dd_alpha,
                                                            float dd_radius, float dd_min_radius) {
     int* radius_i = reinterpret_cast<int*>(&radii[idx]);
@@ -108,6 +117,8 @@ __device__ __forceinline__ void prrtc_radius_shrink_atomic(float* radii, int idx
     }
 }
 
+// Grow, after a successful extension: a bounded radius grows by (1 + dd_alpha); an unbounded
+// one stays unbounded.
 __device__ __forceinline__ void prrtc_radius_grow_atomic(float* radii, int idx, float dd_alpha) {
     int* radius_i = reinterpret_cast<int*>(&radii[idx]);
     int old_i = atomicAdd(radius_i, 0);
@@ -164,6 +175,8 @@ extern "C" __attribute__((visibility("default"))) int prrax_get_last_stats(
     (void)out;
     return 0;
 }
+// Device-wide nanosecond clock (PTX %globaltimer), comparable across blocks; used for the solve's
+// start time and time limits.
 __device__ __forceinline__ unsigned long long globaltimer_ns() {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -206,6 +219,10 @@ __device__ void init_problem(const float* __restrict__ start_config,  // [dim]
     }
 }
 
+// ============================================================================================
+// Sampling: Halton low-discrepancy sequences. halton_next*() return the radical inverse of
+// `state` in the given base (a value in [0, 1)) and advance state by one. One thread calls it.
+// ============================================================================================
 // Halton sequence for low-discrepancy sampling
 template <int BASE>
 __device__ __forceinline__ float halton_next(int& state) {
@@ -253,6 +270,7 @@ __device__ __forceinline__ const float* frame_tf(const float* T, int j) {
     return j >= 0 ? T + j * 7 : kIdentityTf;
 }
 
+// Reads a flag another block may write (e.g. `solved`) without the compiler caching it.
 __device__ __forceinline__ int volatile_load(const int* p) {
     return *(const volatile int*)p;
 }
@@ -265,6 +283,22 @@ __device__ __forceinline__ void edge_point(const float* base, const float* delta
     glass::thread::axpy<float, N>(t, const_cast<float*>(delta), out);
 }
 
+// ============================================================================================
+// Collision checking.
+//
+// Robot model: spheres attached to FK frames, baked into prrax_gen.cuh (prrax::). Fine spheres
+// are grouped under "coarse" bounding spheres (one per link or group); each coarse sphere
+// encloses its group's fine spheres, so a coarse miss proves the whole group clear. Self
+// collision uses coarse self pairs, each owning a range of fine sphere pairs (kSelfPairRanges).
+//
+// Checkers, from oldest to fastest:
+//   prrtc_config_in_collision*   one thread (or lanes split by first/stride) per config,
+//                                obstacles read straight from global memory (CollisionContext).
+//   prrtc_fkcc_warp*             one thread per config, whole warp votes for early exit,
+//                                obstacles cached in shared memory (FastWorld / fw_build).
+//   prrtc_edge_cc_cooperative    groups of PRRTC_CC_LANES lanes share one config.
+// All are binary and conservative in the same way: "in collision" if any sphere touches (<= 0).
+// ============================================================================================
 struct CollisionContext {
     // World obstacles are per call; the robot model (FK tables or cricket2's trace, spheres,
     // self pairs, coarse groups) is baked into the build (grim::robot::, prrax::).
@@ -466,6 +500,15 @@ __device__ __forceinline__ bool prrtc_sphere_vs_world_sq(const CollisionContext&
     return false;
 }
 
+// ---- Fast world: the obstacle view used by the warp checker (prrtc_fkcc_warp) ----
+// Filled by fw_build; identical on every thread of the block. Arrays point into the shared
+// FastWorldCache when the obstacle count fits its caps, else straight at global memory (and the
+// matching dmin_* is nullptr, disabling the early stop).
+//
+// dmin_X[i] is a lower bound on the distance from the world origin to ANY obstacle i..n-1 of that
+// kind (a suffix minimum). For a robot sphere at c with radius r, if dmin_X[i] - r > |c| then by
+// the triangle inequality no remaining obstacle can touch it, so the loop may break. This holds
+// in any obstacle order; sorting obstacles by distance only makes the break happen sooner.
 struct FastWorld {
     const float* sph;       // [ns * 4]
     const float* cap;       // [nc * 8] if cap_precomp else [nc * 7]
@@ -475,11 +518,14 @@ struct FastWorld {
     const float* dmin_cap;  // [nc]
     const float* dmin_box;  // [nb]
     int ns, nc, nb, nh;
-    int cap_precomp;  // 1: [p1x,p1y,p1z, vx,vy,vz, inv_len2, r]
-    int use_masks;    // 1: ns,nc,nb,nh <= 32
-    int enabled;
-    const int* solved;
+    int cap_precomp;    // 1: [p1x,p1y,p1z, vx,vy,vz, inv_len2, r]
+    int use_masks;      // 1: ns,nc,nb,nh <= 32
+    int enabled;        // 0: nothing to check (no robot spheres, or no obstacles and no self pairs)
+    const int* solved;  // problem's solved flag: checks abort (result 3) once it is set
 };
+
+// Per-obstacle hit tests of one robot sphere (centre sx,sy,sz, radius rr), all on squared
+// distances (no sqrtf). True when touching or penetrating.
 
 __device__ __forceinline__ bool fw_sphere_hit(const float* obs, float sx, float sy, float sz,
                                               float rr) {
@@ -490,7 +536,7 @@ __device__ __forceinline__ bool fw_sphere_hit(const float* obs, float sx, float 
 
 __device__ __forceinline__ bool fw_cap_hit(const FastWorld& fw, int wc, float sx, float sy,
                                            float sz, float rr) {
-    if (fw.cap_precomp) {
+    if (fw.cap_precomp) {  // cached layout: segment vector and 1/|v|^2 precomputed by fw_build
         const float* cap = &fw.cap[wc * 8];
         const float vx = cap[3], vy = cap[4], vz = cap[5], inv_l2 = cap[6];
         const float t = fmaxf(
@@ -519,6 +565,8 @@ __device__ __forceinline__ bool fw_cap_hit(const FastWorld& fw, int wc, float sx
     }
 }
 
+// Box: project the offset onto the box's three unit axes, clamp to the half-extents, compare the
+// squared excess against rr2 (= radius squared, note: not the radius).
 __device__ __forceinline__ bool fw_box_hit(const float* box, float sx, float sy, float sz,
                                            float rr2) {
     const float dx = sx - box[0], dy = sy - box[1], dz = sz - box[2];
@@ -535,9 +583,10 @@ __device__ __forceinline__ bool fw_hs_hit(const float* hs, float sx, float sy, f
     return (sx - hs[3]) * hs[0] + (sy - hs[4]) * hs[1] + (sz - hs[5]) * hs[2] <= rr;
 }
 
+// One robot sphere against every obstacle; true on the first hit. Halfspaces have no early stop.
 __device__ __forceinline__ bool fw_sphere_vs_all(const FastWorld& fw, float sx, float sy, float sz,
                                                  float rr) {
-    const float c2 = sx * sx + sy * sy + sz * sz;
+    const float c2 = sx * sx + sy * sy + sz * sz;  // |c|^2, for the dmin suffix-min cutoff
     const float rr2 = rr * rr;
     for (int ws = 0; ws < fw.ns; ++ws) {
         if (fw.dmin_sph) {
@@ -566,6 +615,9 @@ __device__ __forceinline__ bool fw_sphere_vs_all(const FastWorld& fw, float sx, 
     return false;
 }
 
+// Like fw_sphere_vs_all for a coarse sphere, but records EVERY obstacle it touches: bit i of
+// ms/mc/mb/mh is obstacle i of that kind. The fine spheres of the group then only need testing
+// against those obstacles. Requires fw.use_masks (at most 32 obstacles of each kind).
 __device__ __forceinline__ void fw_coarse_masks(const FastWorld& fw, float sx, float sy, float sz,
                                                 float rr, uint32_t& ms, uint32_t& mc, uint32_t& mb,
                                                 uint32_t& mh) {
@@ -598,6 +650,8 @@ __device__ __forceinline__ void fw_coarse_masks(const FastWorld& fw, float sx, f
     }
 }
 
+// The solved flag, read once by lane 0 and broadcast, so every lane in lane_mask takes the same
+// branch. lane_mask must include lane 0 and every lane must call it.
 __device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mask) {
     int s = 0;
     if ((threadIdx.x & 31) == 0) s = volatile_load(solved);
@@ -608,6 +662,12 @@ __device__ __forceinline__ bool warp_solved(const int* solved, unsigned lane_mas
 // All lanes in `lane_mask` enter together; returns 0 (free), 1 (env hit), 2 (self hit), 3 (aborted).
 // SMEM_X: the frames go to this lane's column of a shared [12 * (n_fused_frames + 1)][32] buffer
 // (X_smem_lane), else to local memory. Compile-time, so the frame indexing folds.
+//
+// Thread model: each lane checks its own config, but every early exit is a warp vote
+// (__any_sync), so all lanes leave together with the same result. That is why the result is
+// "some lane's config collides", and why every lane in lane_mask must reach each vote.
+// Order: world pass per coarse group from tip to root (distal links collide most often), then
+// self pairs; the solved flag is polled every few groups/pairs.
 template <bool SMEM_X>
 __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, const FastWorld& fw,
                                               unsigned lane_mask,
@@ -637,6 +697,8 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, con
             } else {
                 near = fw_sphere_vs_all(fw, cck[0], cck[1], cck[2], prrax::kCoarseRadius[k]);
             }
+            // Refine only if some lane's coarse sphere is near; lanes that are not near idle
+            // through the refine and join the vote below.
             if (__any_sync(lane_mask, near)) {
                 bool hit = false;
                 if (near) {
@@ -644,6 +706,10 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, con
                     const int e = prrax::kFineOffsets[k + 1];
                     if (fw.use_masks) {
                         // Box-local link transform via mantis-traced prrax::box_local_frame when >= 3 spheres
+                        // For each touched box: express the link frame in the box's frame once,
+                        // so each fine sphere costs one transform plus a clamp (no per-sphere
+                        // projection onto the box axes). Sub-groups, when generated, add one more
+                        // bounding-sphere level inside the group.
                         if (mb != 0u && (e - s) >= 3) {
                             const int fslot = static_cast<int>(prrax::kFusedCoarse[5 * k]);
                             float T_reg[12];
@@ -722,8 +788,9 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, con
                                 }
                                 if (hit) break;
                             }
-                            mb = 0u;
+                            mb = 0u;  // boxes fully handled above; the generic loop skips them
                         }
+                        // Generic refine: each fine sphere vs only the obstacles in the masks.
                         if (!hit && (ms | mc | mb | mh) != 0u) {
                             for (int rs = e - 1; rs >= s; --rs) {
                                 if (!prrax::kSphereWorld[rs]) continue;
@@ -732,7 +799,7 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, con
                                 const float rr = prrax::kSphereRadius[rs];
                                 const float rr2 = rr * rr;
                                 uint32_t m = mb;
-                                while (m) {
+                                while (m) {  // visit set bits: __ffs = lowest, m &= m-1 clears it
                                     const int wb = __ffs(m) - 1;
                                     m &= m - 1;
                                     if (fw_box_hit(&fw.box[wb * 15], wp[0], wp[1], wp[2], rr2)) {
@@ -773,7 +840,7 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, con
                                 if (hit) break;
                             }
                         }
-                    } else {
+                    } else {  // too many obstacles for masks: fine spheres vs everything
                         for (int rs = e - 1; rs >= s; --rs) {
                             if (!prrax::kSphereWorld[rs]) continue;
                             float wp[3];
@@ -791,6 +858,8 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, con
                 }
             }
         }
+        // Self collision: gate each coarse pair with a tight per-pair bounding sphere when the
+        // generator produced one (kSelfPairHasTight), else with the two coarse spheres.
         for (int p = prrax::n_coarse_self_pairs - 1; p >= 0; --p) {
             if (((p & 3) == 0) && fw.solved && warp_solved(fw.solved, lane_mask)) {
                 return 3;
@@ -838,7 +907,7 @@ __device__ __noinline__ int prrtc_fkcc_warp_t(const float* __restrict__ cfg, con
             }
         }
         return 0;
-    } else {
+    } else {  // robot has no coarse model: flat sweep of all fine spheres, then all self pairs
         for (int rs = prrax::n_spheres - 1; rs >= 0; --rs) {
             bool hit = false;
             if (prrax::kSphereWorld[rs]) {
@@ -882,6 +951,12 @@ struct FastWorldCache {
     float dmin_sph[kSph], dmin_cap[kCap], dmin_box[kBox];
 };
 // Collective (every block thread). fw: the world view; the same on every thread.
+// Called once per problem. Phases, separated by __syncthreads():
+//   1. copy obstacles that fit the caps into shared memory (capsules re-packed as
+//      [p1, v, 1/|v|^2, r]) and compute each capsule's origin distance;
+//   2. origin distance of each sphere and box (surface distance minus 1e-5 slack, >= 0);
+//   3. thread 0 turns the per-obstacle distances into suffix minima (see FastWorld);
+//   4. every thread fills its own copy of fw.
 __device__ void fw_build(FastWorldCache& c, FastWorld& fw, const float* g_sph, int ns,
                          const float* g_cap, int nc, const float* g_box, int nb, const float* g_hs,
                          int nh, const int* solved) {
@@ -1098,6 +1173,10 @@ __device__ __noinline__ bool prrtc_fused_in_collision(const float* cfg, const Co
     return false;
 }
 
+// Dispatch on ctx.collision_mode for one config: 2 -> coarse->fine (if the robot has a coarse
+// model that fits PRRTC_MAX_LINKS), 1 -> differentiable (run on part 0 only), else flat binary.
+// part/lanes: this caller's share of the pairs (part < 0: the whole check on one thread).
+// With a split, the config collides if ANY part returns true; the caller must OR the results.
 __device__ __noinline__ bool prrtc_config_in_collision(const float* cfg,
                                                        const CollisionContext& ctx, int part = -1,
                                                        int lanes = PRRAX_WP_LANES) {
@@ -1148,6 +1227,9 @@ __device__ __forceinline__ int prrtc_gap_substeps(const float* prev, const float
     return n > PRRAX_GAP_MAX_SUB ? 0 : n;
 }
 
+// One thread (or one part of a split check): sweeps the gap prev -> wp as described above.
+// Inner substeps are interpolated (and, under a TSR, projected and drift-checked); the last
+// substep is wp itself, unprojected. cons == nullptr: unconstrained. lo/hi: joint limits.
 __device__ __noinline__ bool prrtc_gap_invalid(const float* prev, const float* wp, int dim,
                                                const CollisionContext& ctx, int part, int lanes,
                                                const float* cons, const float* lo,
@@ -1206,6 +1288,7 @@ __device__ __noinline__ void prrtc_edge_cc_cooperative(
     if (n_groups == 0 || group >= n_groups) return;
 
     const int lane_in_warp = tid & (WARP_SIZE - 1);
+    // This group's lanes within the warp: PRRTC_CC_LANES consecutive bits.
     const unsigned group_mask = ((1u << PRRTC_CC_LANES) - 1u)
                                 << ((lane_in_warp / PRRTC_CC_LANES) * PRRTC_CC_LANES);
     const int group_lane0 = (lane_in_warp / PRRTC_CC_LANES) * PRRTC_CC_LANES;
@@ -1225,6 +1308,7 @@ __device__ __noinline__ void prrtc_edge_cc_cooperative(
         if (lane == 0) stop = (atomicAdd(any_collision_sh, 0) != 0) ? 1 : 0;
         stop = __shfl_sync(group_mask, stop, group_lane0);
         if (stop) break;
+        // Work item -> (waypoint w, substep s): n_sub slots per gap, the unused ones skipped.
         const int w = item / n_sub, s = item % n_sub + 1;
         if (w >= W) break;
 
@@ -1420,6 +1504,10 @@ __device__ void plan_problem(
     int sampler = 1             // 0: pRRTC's Halton (per-block shuffled prime bases);
                                 // 1: Cranley-Patterson-shifted Halton (shared bases)
 ) {
+    // Thread model: the whole block calls this and every thread must reach each
+    // __syncthreads() below, so all early returns are block-uniform (decided from shared
+    // state). Scalar bookkeeping (sampling, tree allocation, counters) runs on tid 0; nearest-
+    // neighbour search, edge checks and node writes are spread over the block's threads.
     const int tid = threadIdx.x;
     // Configurations have the robot's actuated joints: compile-time, so the per-dimension
     // loops (nearest neighbour, interpolation) unroll.
@@ -2314,6 +2402,7 @@ __global__ void prrax_proof_bounds_kernel(const float* __restrict__ lo,
     }
 }
 
+// One block per problem: project_roots for problem blockIdx.x (see project_roots).
 __global__ void prrax_roots_batch_kernel(BatchLayout L, const float* __restrict__ lo,
                                          const float* __restrict__ hi) {
     const int p = blockIdx.x;
@@ -2425,6 +2514,8 @@ __global__ void prrax_plan_batch_kernel(BatchLayout L, const float* __restrict__
     }
 }
 
+// One block per problem: traces its solved path into path [batch, max_path, dim] and writes
+// path_len and the planning time (t_start .. t_end) in ms. w1: interior waypoints per edge.
 __global__ void prrax_path_batch_kernel(BatchLayout L, float* __restrict__ path,
                                         int* __restrict__ path_len, float* __restrict__ time_ms,
                                         int w1, int max_path) {
@@ -2829,6 +2920,8 @@ struct PrraxArena {
     void reset() {
         for (auto& c : chunks) c.used = 0;
     }
+    // Bump-allocates from the first chunk with room (256-byte aligned); otherwise adds a chunk
+    // of at least 64 MiB, falling back to exactly `bytes`. nullptr if cudaMalloc fails.
     void* alloc(size_t bytes) {
         bytes = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
         for (auto& c : chunks)
@@ -3432,6 +3525,9 @@ struct PrraxDirectState {
 extern "C" __attribute__((visibility("default"))) int prrax_plan_direct(
     const float* h_in, long long in_floats, float* h_out, long long out_floats,
     const PrraxPlanSettings* settings, int max_path, int constrained) {
+    // Sequence: per-(thread, device) state (created on first use) -> reset the arena -> copy
+    // inputs up -> prrax_plan_compact -> copy the packed output to pinned staging -> sync ->
+    // memcpy into the caller's h_out. The arena and staging are reused across calls.
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return -2;
     thread_local std::unordered_map<int, std::unique_ptr<PrraxDirectState>> states;
@@ -3456,7 +3552,7 @@ extern "C" __attribute__((visibility("default"))) int prrax_plan_direct(
     }
     st->arena.reset();
     PrraxArena* prev_arena = prrax_arena_cur;
-    prrax_arena_cur = &st->arena;
+    prrax_arena_cur = &st->arena;  // routes prrax_scratch() to this arena (no XLA allocator)
     cudaError_t e;
     {
         PrraxScratchScope scope;
@@ -3503,6 +3599,9 @@ __global__ void __launch_bounds__(32)
     }
 }
 
+// Host wrapper of prrax_fast_cc_batch_kernel: n configs [n, n_q] against one world; writes
+// h_hit [n] (nonzero = collision). Synchronous and allocates/frees its own device buffers on
+// the default stream (a test utility, not a hot path). Returns 0, or -1 if the run failed.
 extern "C" __attribute__((visibility("default"))) int prrax_fast_cc_batch(
     const float* h_qs, int n, const float* h_sph, int ns, const float* h_cap, int nc,
     const float* h_box, int nb, const float* h_hs, int nh, uint8_t* h_hit) {
@@ -3767,6 +3866,8 @@ static cudaError_t prrax_simplify_raw(cudaStream_t stream, const float* inputs, 
     return cudaGetLastError();
 }
 
+// XLA FFI handler of prrax_simplify_raw: copies path_in to the output, then simplifies it in
+// place on XLA's stream with scratch from XLA's allocator.
 static ffi::Error PrraxSimplifyImpl(
     cudaStream_t stream, ffi::ScratchAllocator scratch,
     ffi::Buffer<ffi::DataType::F32> inputs,   // see prrax_simplify_raw

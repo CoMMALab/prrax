@@ -283,6 +283,9 @@ def _prove_link_pair_separated(
     L_rj_coeff = np.zeros(m, dtype=np.float64)
 
     def _accum_chain_lipschitz(chain: list[int], coeff_arr: np.ndarray):
+        """Add one chain's per-joint Lipschitz bounds: into ``L_base`` the displacement a unit
+        joint motion can cause at the chain end, and into ``coeff_arr`` the revolute-joint
+        coefficient that is later scaled by the sphere's offset from the link."""
         # Suffix upper bound on distance from joint j's origin to end of chain
         n_c = len(chain)
         seg = np.zeros(n_c, dtype=np.float64)
